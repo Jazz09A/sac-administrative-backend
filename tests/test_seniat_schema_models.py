@@ -15,7 +15,6 @@ os.environ.setdefault("AUTH_PERSON_ID", "V12345678")
 os.environ.setdefault("AUTH_PASSWORD", "password1")
 os.environ.setdefault("ADMIN_EMAIL", "admin@local")
 
-import src.models.asset  # noqa: F401
 import src.models.contributor  # noqa: F401
 import src.models.face_template  # noqa: F401
 import src.models.fiscal  # noqa: F401
@@ -23,7 +22,6 @@ import src.models.photo  # noqa: F401
 import src.models.user  # noqa: F401
 import src.models.visit  # noqa: F401
 from src.api.v1.biometrics import EnrollRequest
-from src.models.asset import AssetMovement, AssetMovementDirection, SeniatAsset
 from src.models.contributor import Contributor, ContributorType
 from src.models.face_template import FaceRegion, FaceTemplate
 from src.models.user import UserCreate
@@ -68,25 +66,6 @@ def test_gate_officer_manager_roles_are_valid() -> None:
             role=role,
         )
         assert user.role == role
-
-
-def test_seniat_asset_is_institutional_not_taxpayer_belonging() -> None:
-    asset = SeniatAsset(
-        inventory_code="BN-001",
-        serial="SN-99",
-        brand="Dell",
-        model="Latitude",
-        category="computacion",
-    )
-    movement = AssetMovement(
-        asset_id=asset.id,
-        carrier_user_id=asset.id,
-        direction=AssetMovementDirection.OUT,
-    )
-    assert "seniat_assets" == SeniatAsset.__tablename__
-    assert movement.visit_id is None
-    assert not hasattr(asset, "contributor_id")
-    assert "carrier_user_id" in AssetMovement.model_fields
 
 
 def test_contributor_rif_and_name_are_optional() -> None:

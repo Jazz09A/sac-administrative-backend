@@ -29,7 +29,7 @@ El arranque llama `SQLModel.metadata.create_all`. **No altera tablas ya existent
 - Login: `POST /api/v1/auth/login` (`person_id` + `password`) → JWT HS256 + refresh
 - Roles: `admin|user|gate|officer|manager`
 - Operador (`require_operator`): los cinco roles anteriores (incluye `user`)
-- Solo admin: CRUD `/users`, `DELETE /visits/{id}`, `POST /fiscals/sync`, POST/PATCH/DELETE catálogo `/assets`
+- Solo admin: CRUD `/users`, `DELETE /visits/{id}`, `POST /fiscals/sync`
 - `REQUIRE_AUTH` existe en config **pero no se lee** en `Depends`: las rutas protegidas siempre exigen JWT
 
 Tras rotar `SECRET_KEY` hay que volver a iniciar sesión.
@@ -44,5 +44,5 @@ uv run pytest
 
 - Refresh token se guarda en claro
 - `verify_token` no recarga `is_active` ni `role` desde Postgres
-- No hay ruta `/api/v1/files` en el router: fotos de visitas/bienes se persisten, pero la URL pública no sirve el archivo
+- `GET /api/v1/files/{key}` sirve el archivo del storage local sin JWT (las fotos se pintan con `<img src>` y no pueden mandar el header Bearer); el control queda en la opacidad de la object key
 - `POST /visits/` sigue exigiendo `BUCKET_NAME_S3` (o bucket Supabase) como metadato de foto aunque `STORAGE_PROVIDER=local`

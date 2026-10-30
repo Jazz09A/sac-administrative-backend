@@ -190,30 +190,6 @@ Comportamiento: boca ocluida → periocular; `glasses=true` filtra plantillas gl
 
 ---
 
-## Assets — patrimonio institucional (operador; catálogo write = admin)
-
-Solo equipos/mobiliario SENIAT. **Sin** `contributor_id` en el bien. `carrier_user_id` = funcionario (`users.id`). `visit_id` opcional en movimientos.
-
-| Método | Ruta | Auth | Notas |
-|--------|------|------|--------|
-| GET | `/api/v1/assets/alerts/open-out` | operador | `visit_id?` query |
-| GET | `/api/v1/assets/export.csv` | operador | `text/csv`, filename `seniat-assets.csv`. No Excel/PDF |
-| POST | `/api/v1/assets/` | **admin** | 409 código/serial duplicado |
-| GET | `/api/v1/assets/` | operador | `status`, `q`, `skip`, `limit` |
-| GET | `/api/v1/assets/{asset_id}` | operador | |
-| PATCH | `/api/v1/assets/{asset_id}` | **admin** | |
-| DELETE | `/api/v1/assets/{asset_id}` | **admin** | 204 |
-| POST | `/api/v1/assets/{asset_id}/photo` | operador | JPEG/PNG/WEBP ≤10 MB. Persiste `photo_object_key`. **No hay GET de archivo** |
-| POST | `/api/v1/assets/{asset_id}/assign` | operador | `{ "user_id", "workstation"? }` |
-| POST | `/api/v1/assets/{asset_id}/release` | operador | |
-| POST | `/api/v1/assets/{asset_id}/movements` | operador | `{ "direction": "out"\|"in", "carrier_user_id", "visit_id"?, "notes"? }` |
-
-Estados del bien: `in_sede`, `assigned`, `in_transit_out`.
-
-No documentar la foto de bien como visible al recargar: `LOCAL_STORAGE_PUBLIC_URL=/api/v1/files` no está montada en el router.
-
----
-
 ## Dashboard (operador)
 
 ### GET `/api/v1/dashboard/advanced`

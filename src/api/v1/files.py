@@ -1,13 +1,12 @@
 """
-API Files: sirve los archivos del storage local (fotos de visitas y bienes).
+API Files: sirve los archivos del storage local (fotos de visitas).
 
 Decisión de seguridad: la ruta NO exige JWT a propósito. El frontend consume
-las fotos con `<img src=...>` (ver `services/assets.ts::assetPhotoUrl` y
-`components/visits/visit-photo.tsx`): una petición de `<img>` no puede
-enviar un header `Authorization: Bearer`, así que exigir token rompería la
-visualización de todas las fotos. El control de acceso queda en la
-opacidad de la object key (uuid4 + uuid de visita), que funciona como URL
-capability, y en el despliegue on-premise LAN.
+las fotos con `<img src=...>` (ver `components/visits/visit-photo.tsx`): una
+petición de `<img>` no puede enviar un header `Authorization: Bearer`, así que
+exigir token rompería la visualización de todas las fotos. El control de acceso
+queda en la opacidad de la object key (uuid4 + uuid de visita), que funciona
+como URL capability, y en el despliegue on-premise LAN.
 
 La proteccion anti-path-traversal se delega en `LocalFileStorageRepository._resolve_key`,
 la misma que usa la subida: una clave con ".." o absoluta se rechaza con 400

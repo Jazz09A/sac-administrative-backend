@@ -12,7 +12,6 @@ os.environ.setdefault("AUTH_PERSON_ID", "V12345678")
 os.environ.setdefault("AUTH_PASSWORD", "password1")
 os.environ.setdefault("ADMIN_EMAIL", "admin@local")
 
-import src.models.asset  # noqa: F401
 import src.models.contributor  # noqa: F401
 import src.models.face_template  # noqa: F401
 import src.models.fiscal  # noqa: F401

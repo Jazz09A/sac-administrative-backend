@@ -14,13 +14,11 @@ Storage **local por defecto**. S3/Supabase no son obligatorios.
 
 | Hay | No hay (esta iteración) |
 |-----|-------------------------|
-| JWT en biometrics, visits, contributors, dashboard, fiscals, assets, WS | Ticket térmico |
-| Bienes = patrimonio institucional (`seniat_assets*`) | Pertenencias del contribuyente en bienes |
-| Export CSV de bienes (stdlib `csv`) | Excel / PDF |
+| JWT en biometrics, visits, contributors, dashboard, fiscals, WS | Ticket térmico |
 | LBPH + recortes periocular/nariz | ArcFace / GPU |
 | `create_all` + unique index de ticket al arranque | Migraciones Alembic versionadas en git |
 
-`alembic/` está gitignored. `create_all` **no ALTER** un Postgres ya creado: columnas nuevas (p. ej. `ticket_no`, `cedula`, tablas de bienes) y nullability de `Contributor.rif`/`name` y `Visit.reason` no aparecen solas en una base vieja. Recrear Postgres o ALTER manual.
+`alembic/` está gitignored. `create_all` **no ALTER** un Postgres ya creado: columnas nuevas (p. ej. `ticket_no`, `cedula`) y nullability de `Contributor.rif`/`name` y `Visit.reason` no aparecen solas en una base vieja. Recrear Postgres o ALTER manual.
 
 ## 3. Diagrama de dominio (Postgres)
 
@@ -64,47 +62,20 @@ erDiagram
         varchar object_key
         varchar bucket
     }
-    SENIAT_ASSETS {
-        uuid id PK
-        varchar inventory_code UNIQUE
-        varchar serial UNIQUE
-        varchar status "in_sede|assigned|in_transit_out"
-        uuid assigned_user_id FK
-        varchar photo_object_key
-    }
-    SENIAT_ASSET_ASSIGNMENTS {
-        int id PK
-        uuid asset_id FK
-        uuid user_id FK
-    }
-    SENIAT_ASSET_MOVEMENTS {
-        uuid id PK
-        uuid asset_id FK
-        uuid carrier_user_id FK
-        uuid visit_id FK "opcional"
-        varchar direction "out|in"
-        varchar status "open|closed"
-    }
 
     CONTRIBUTOR ||--o{ VISIT : tiene
     CONTRIBUTOR ||--o{ FACE_TEMPLATES : galeria
     VISIT ||--o{ PHOTO : evidencia
-    USERS ||--o{ SENIAT_ASSET_ASSIGNMENTS : funcionario
-    SENIAT_ASSETS ||--o{ SENIAT_ASSET_ASSIGNMENTS : asignacion
-    SENIAT_ASSETS ||--o{ SENIAT_ASSET_MOVEMENTS : movimiento
-    VISIT ||--o{ SENIAT_ASSET_MOVEMENTS : traza_opcional
 ```
-
-El bien **no** tiene `contributor_id`. Un movimiento puede ligarse a una visita solo para trazar salida/retorno de equipo SENIAT.
 
 ## 4. Capas
 
 | Capa | Rol | Ejemplos |
 |------|-----|----------|
-| API | Rutas FastAPI | `src/api/v1/{auth,visits,biometrics,assets,ws,...}.py` |
-| Servicios | Flujo de negocio | `VisitService`, `AssetService`, `services/biometrics/` |
+| API | Rutas FastAPI | `src/api/v1/{auth,visits,biometrics,ws,...}.py` |
+| Servicios | Flujo de negocio | `VisitService`, `services/biometrics/` |
 | Repositorios | Postgres / disco | `visit_postgres_repository`, `local_repository` |
-| Modelos | SQLModel | `visit`, `contributor`, `face_template`, `asset`, `user` |
+| Modelos | SQLModel | `visit`, `contributor`, `face_template`, `user` |
 | Core | Config, JWT, DB | `config.py`, `security.py`, `database.py` |
 | Realtime | Broadcast WS | `src/realtime/visit_ws_manager.py` |
 
@@ -114,8 +85,8 @@ Prefijo: `API_V1_STR=/api/v1` (`main.py` incluye `api_router`). Health: `GET /he
 
 - JWT HS256. Login público: `POST /api/v1/auth/login`.
 - `OPERATOR_ROLES` = `admin|user|gate|officer|manager`. `require_operator` incluye los cinco (también `user`).
-- `require_admin`: solo `admin` — CRUD users, delete visita, `POST /fiscals/sync`, POST/PATCH/DELETE catálogo bienes.
-- `GET /api/v1/auth/me` incluye `id` (UUID) para carrier / “asignarme”.
+- `require_admin`: solo `admin` — CRUD users, delete visita, `POST /fiscals/sync`.
+- `GET /api/v1/auth/me` incluye `id` (UUID) del usuario autenticado.
 - `REQUIRE_AUTH` en settings **no se consulta** en Depends: las rutas con `require_*` siempre piden JWT.
 
 Deuda media conocida:
@@ -135,7 +106,7 @@ Local (`src/infrastructure/storage/local_repository.py`):
 - Rechaza keys absolutas y segmentos `..`
 - `get_public_url` arma `{LOCAL_STORAGE_PUBLIC_URL}/{key}` (default `/api/v1/files/...`)
 
-**Hueco:** no existe router que sirva `/api/v1/files`. Las fotos se escriben a disco; no documentar “la foto se ve al recargar” como comportamiento actual.
+**Nota:** `GET /api/v1/files/{key}` sí existe (`src/api/v1/files.py`) y sirve el archivo del disco. No exige JWT a propósito: las fotos se pintan con `<img src=...>` y esa petición no puede mandar `Authorization: Bearer`. El control de acceso queda en la opacidad de la object key (uuid4 + uuid de visita) y en el despliegue on-premise LAN.
 
 **Hueco visitas:** `POST /visits/` aún exige `BUCKET_NAME_S3` o `BUCKET_NAME_SUPABASE` como metadato aunque el provider sea `local`. El archivo sí puede ir a disco; el bucket vacío aborta el ingreso con 500.
 
@@ -162,13 +133,7 @@ No hay RIF sintético `TEMP-`/`PEND-` en el flujo.
 - Ambos ojos no visibles → `needs_document` + `fallback=cedula_rif` (el kiosko pide solo cédula)
 - Motor: OpenCV LBPH. No ArcFace/GPU
 
-## 9. Bienes institucionales
-
-CRUD `/api/v1/assets`, foto, assign, release, movements `out|in` (`carrier_user_id` = funcionario, `visit_id` opcional), `GET /alerts/open-out`, `GET /export.csv`.
-
-Alta/edición/baja del catálogo: admin. Consulta y movimientos: operador.
-
-## 10. Tiempo real
+## 9. Tiempo real
 
 `WS /api/v1/ws/visits`. Token: query `access_token` o header `Authorization: Bearer`. Código de cierre `4401` si el token es inválido o el rol no es operador.
 
@@ -176,7 +141,7 @@ Eventos publicados desde visitas: `visit.created`, `visit.called`, `visit.closed
 
 Mensaje: `{ type, occurred_at, payload }`. `POST /ws/visits/test-notification` solo si `ENVIRONMENT` es local/dev.
 
-## 11. Timestamps y zona horaria
+## 10. Timestamps y zona horaria
 
 | Dato | Tipo | Zona |
 |------|------|------|

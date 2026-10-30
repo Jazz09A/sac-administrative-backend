@@ -342,4 +342,3 @@ class Visit(VisitBase, table=True):  # type: ignore
     contributor: "Contributor" = Relationship(back_populates="visits")  # noqa: F821
     fiscal: "Fiscal" = Relationship()  # noqa: F821
     photos: list["Photo"] = Relationship(back_populates="visit")  # noqa: F821
-    asset_movements: list["AssetMovement"] = Relationship(back_populates="visit")  # noqa: F821
