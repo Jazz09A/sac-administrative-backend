@@ -65,6 +65,32 @@ def _venezuela_today() -> date:
     return datetime.now(VENEZUELA_TZ).date()
 
 
+def _resolve_photo_bucket(settings: Settings) -> str | None:
+    """Bucket que exige el provider de storage activo.
+
+    - local: el almacenamiento es disco, no hay bucket -> None.
+    - supabase: exige BUCKET_NAME_SUPABASE.
+    - s3: exige BUCKET_NAME_S3.
+    """
+    provider = settings.STORAGE_PROVIDER.strip().lower()
+    if provider == "local":
+        return None
+
+    if provider == "supabase":
+        bucket_name = settings.BUCKET_NAME_SUPABASE.strip()
+        bucket_name_setting_name = "BUCKET_NAME_SUPABASE"
+    else:
+        bucket_name = settings.BUCKET_NAME_S3.strip()
+        bucket_name_setting_name = "BUCKET_NAME_S3"
+
+    if not bucket_name:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Configuracion incompleta: {bucket_name_setting_name} es obligatorio",
+        )
+    return bucket_name
+
+
 def _visit_names_update(visit: Visit) -> dict[str, str | None]:
     contributor = visit.contributor
     return {
@@ -200,17 +226,7 @@ async def register_ingreso(
     if not photo.filename:
         raise HTTPException(status_code=400, detail="La imagen es obligatoria")
 
-    if settings.STORAGE_PROVIDER == "supabase":
-        bucket_name = settings.BUCKET_NAME_SUPABASE.strip()
-        bucket_name_setting_name = "BUCKET_NAME_SUPABASE"
-    else:
-        bucket_name = settings.BUCKET_NAME_S3.strip()
-        bucket_name_setting_name = "BUCKET_NAME_S3"
-    if not bucket_name:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Configuracion incompleta: {bucket_name_setting_name} es obligatorio",
-        )
+    bucket_name = _resolve_photo_bucket(settings)
 
     visit_in = VisitCreate(
         contributor_cedula=contributor_cedula,

@@ -10,8 +10,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ConfigDict, field_validator, model_validator
 from pydantic import Field as PydanticField
+from sqlalchemy import Column
 from sqlmodel import Field, Relationship, SQLModel
 
+from src.core.datetime_type import UtcNaiveDateTime
 from src.models.photo import PhotoPublic
 
 try:
@@ -312,15 +314,29 @@ class Visit(VisitBase, table=True):  # type: ignore
     contributor_id: int = Field(foreign_key="contributor.id", index=True)
     fiscal_id: Optional[int] = Field(default=None, foreign_key="fiscals.id", index=True)
     ticket_no: Optional[str] = Field(default=None, index=True, unique=True, max_length=32)
-    called_at: Optional[datetime] = Field(default=None)
-    closed_at: Optional[datetime] = Field(default=None)
-    exit_at: Optional[datetime] = Field(default=None)
+    called_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
+    closed_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
+    exit_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
     exit_date: Optional[date] = Field(default=None)
     exit_time: Optional[time] = Field(default=None)
     status: VisitStatus = Field(default=VisitStatus.ESPERA)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
-    deleted_at: Optional[datetime] = Field(default=None, index=True)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    updated_at: Optional[datetime] = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=True, default=datetime.utcnow),
+    )
+    deleted_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True, index=True)
+    )
     
     # Relaciones
     contributor: "Contributor" = Relationship(back_populates="visits")  # noqa: F821

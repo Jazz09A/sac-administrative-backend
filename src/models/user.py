@@ -6,7 +6,10 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from pydantic import Field as PydanticField
+from sqlalchemy import Column
 from sqlmodel import Field, SQLModel
+
+from src.core.datetime_type import UtcNaiveDateTime
 
 
 class UserBase(SQLModel):
@@ -64,8 +67,18 @@ class User(UserBase, table=True):  # type: ignore
     email: Optional[str] = Field(default=None, index=True, unique=True, max_length=255)
     hashed_password: str = Field(max_length=255)
     role: str = Field(default="user", max_length=20)
-    last_login_at: Optional[datetime] = Field(default=None)
+    last_login_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
     refresh_token: Optional[str] = Field(default=None, max_length=512)
-    refresh_token_expires_at: Optional[datetime] = Field(default=None)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+    refresh_token_expires_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    updated_at: Optional[datetime] = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=True, default=datetime.utcnow),
+    )

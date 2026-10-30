@@ -13,7 +13,10 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from pydantic import Field as PydanticField
+from sqlalchemy import Column
 from sqlmodel import Field, Relationship, SQLModel
+
+from src.core.datetime_type import UtcNaiveDateTime
 
 
 class AssetStatus(str, Enum):
@@ -51,8 +54,14 @@ class SeniatAsset(SeniatAssetBase, table=True):
     serial: str | None = Field(default=None, index=True, unique=True, max_length=128)
     status: AssetStatus = Field(default=AssetStatus.IN_SEDE, index=True)
     assigned_user_id: UUID | None = Field(default=None, foreign_key="users.id", index=True)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime | None = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    updated_at: datetime | None = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=True, default=datetime.utcnow),
+    )
 
     assignments: list["AssetAssignment"] = Relationship(back_populates="asset")
     movements: list["AssetMovement"] = Relationship(back_populates="asset")
@@ -65,8 +74,13 @@ class AssetAssignment(SQLModel, table=True):
     asset_id: UUID = Field(foreign_key="seniat_assets.id", index=True)
     user_id: UUID = Field(foreign_key="users.id", index=True)
     workstation: str | None = Field(default=None, max_length=128)
-    assigned_at: datetime = Field(default_factory=datetime.utcnow)
-    released_at: datetime | None = Field(default=None)
+    assigned_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    released_at: datetime | None = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
 
     asset: SeniatAsset = Relationship(back_populates="assignments")
 
@@ -81,8 +95,13 @@ class AssetMovement(SQLModel, table=True):
     direction: AssetMovementDirection
     status: AssetMovementStatus = Field(default=AssetMovementStatus.OPEN, index=True)
     notes: str | None = Field(default=None, max_length=500)
-    opened_at: datetime = Field(default_factory=datetime.utcnow)
-    closed_at: datetime | None = Field(default=None)
+    opened_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    closed_at: datetime | None = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
 
     asset: SeniatAsset = Relationship(back_populates="movements")
     visit: Optional["Visit"] = Relationship(back_populates="asset_movements")  # noqa: F821

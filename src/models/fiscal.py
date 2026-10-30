@@ -6,7 +6,10 @@ from enum import Enum
 from typing import Optional
 
 from pydantic import Field as PydanticField
+from sqlalchemy import Column
 from sqlmodel import Field, SQLModel
+
+from src.core.datetime_type import UtcNaiveDateTime
 
 
 class FiscalBase(SQLModel):
@@ -17,15 +20,24 @@ class FiscalBase(SQLModel):
     group_id: Optional[str] = Field(default=None, max_length=64, index=True)
     supervisor_id: Optional[str] = Field(default=None, max_length=64)
     status: bool = Field(default=True, index=True)
-    last_synced_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
+    last_synced_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
 
 
 class Fiscal(FiscalBase, table=True):
     __tablename__ = "fiscals"
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
-    updated_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    updated_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
 
 
 class FiscalPublic(SQLModel):
@@ -48,8 +60,13 @@ class FiscalSyncRun(SQLModel, table=True):
     __tablename__ = "fiscal_sync_runs"
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    started_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
-    finished_at: Optional[datetime] = None
+    started_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    finished_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
+    )
     status: FiscalSyncRunStatus = Field(nullable=False)
     fetched_total: int = Field(default=0, nullable=False)
     inserted_total: int = Field(default=0, nullable=False)

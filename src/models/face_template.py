@@ -3,7 +3,10 @@
 from datetime import datetime
 from enum import Enum
 
+from sqlalchemy import Column
 from sqlmodel import Field, Relationship, SQLModel
+
+from src.core.datetime_type import UtcNaiveDateTime
 
 
 class FaceRegion(str, Enum):
@@ -23,7 +26,10 @@ class FaceTemplate(SQLModel, table=True):
     embedding: bytes
     mesh_vector: bytes | None = Field(default=None)
     image_path: str | None = Field(default=None, max_length=1000)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
 
     contributor: "Contributor" = Relationship(back_populates="face_templates")  # noqa: F821
 

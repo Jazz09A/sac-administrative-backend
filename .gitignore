@@ -11,6 +11,11 @@
 .env.test.local
 .env.production.local
 
+# Credenciales de despliegue: nunca versionar (contiene SECRET_KEY, ACCESS_KEY_S3, etc.)
+sac-administrative-backend.env
+*.env
+!.env.example
+
 alembic/
 tools/
 

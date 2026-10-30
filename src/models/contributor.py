@@ -8,7 +8,10 @@ from typing import Optional
 
 from pydantic import Field as PydanticField
 from pydantic import field_validator
+from sqlalchemy import Column
 from sqlmodel import Field, Relationship, SQLModel
+
+from src.core.datetime_type import UtcNaiveDateTime
 
 
 class ContributorType(str, Enum):
@@ -94,8 +97,14 @@ class Contributor(ContributorBase, table=True):  # type: ignore
     # unique permite varios NULL; create_all no ALTER — recrear Postgres si rif/name eran NOT NULL.
     rif: Optional[str] = Field(default=None, index=True, unique=True, max_length=20)
     cedula: Optional[str] = Field(default=None, index=True, unique=True, max_length=20)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: Optional[datetime] = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    updated_at: Optional[datetime] = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=True, default=datetime.utcnow),
+    )
     
     # Relaciones
     visits: list["Visit"] = Relationship(back_populates="contributor")  # noqa: F821

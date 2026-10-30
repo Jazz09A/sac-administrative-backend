@@ -96,14 +96,23 @@ async def get_advanced_dashboard(session: AsyncSession, target_date: Optional[da
     # Populate últimas
     ultimas_result = await session.execute(ultimas)
     for visit, contrib in ultimas_result.all():
-        result["ultimas_actividades"].append({
-            "id": str(visit.id),
-            "motivo": visit.reason[:100],
-            "contribuyente": contrib.name,
-            "rif": contrib.rif,
-            "responsable": visit.received_by,
-            "status": visit.status,
-            "entry_time": visit.entry_time.strftime("%H:%M")
-        })
-    
+        result["ultimas_actividades"].append(_activity_row(visit, contrib))
+
     return result
+
+
+def _activity_row(visit: Visit, contributor: Contributor) -> dict[str, Any]:
+    """Fila de 'últimas actividades'.
+
+    `reason` es nullable: la garita registra por cédula sin motivo, y una
+    visita así no puede tumbar el dashboard.
+    """
+    return {
+        "id": str(visit.id),
+        "motivo": visit.reason[:100] if visit.reason else None,
+        "contribuyente": contributor.name,
+        "rif": contributor.rif,
+        "responsable": visit.received_by,
+        "status": visit.status,
+        "entry_time": visit.entry_time.strftime("%H:%M"),
+    }

@@ -2,8 +2,9 @@
 FastAPI app principal. Modular routers.
 Última mod: 2026-04-17 09:03 | Changes: Init app, CORS, DB deps, v1 routers.
 """
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 import logging
 
@@ -67,6 +68,34 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _cors_headers_for(origin: str | None) -> dict[str, str]:
+    """Headers CORS para respuestas que no atraviesan CORSMiddleware.
+
+    El 500 lo genera ServerErrorMiddleware, que vive por fuera del middleware
+    CORS. Sin estos headers el browser reporta "blocked by CORS policy" y oculta
+    el error real.
+    """
+    if not origin:
+        return {}
+    if "*" not in _origins and origin not in _origins:
+        return {}
+    headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    if "*" not in _origins:
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return headers
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """500 legible por el browser: JSON + headers CORS, con el detalle en el log."""
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        {"detail": "Error interno del servidor"},
+        status_code=500,
+        headers=_cors_headers_for(request.headers.get("origin")),
+    )
 
 # Health check
 @app.get("/health")

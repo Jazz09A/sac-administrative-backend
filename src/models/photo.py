@@ -5,8 +5,11 @@ Fotos evidencia por visita (MVP: 1+ por visit).
 from typing import Optional
 from sqlmodel import SQLModel, Field, Relationship
 from pydantic import Field as PydanticField
+from sqlalchemy import Column
 from datetime import datetime
 from uuid import UUID
+
+from src.core.datetime_type import UtcNaiveDateTime
 
 
 class PhotoBase(SQLModel):
@@ -33,7 +36,10 @@ class PhotoPublic(PhotoBase):
 class Photo(PhotoBase, table=True):  # type: ignore
     id: Optional[int] = Field(default=None, primary_key=True)
     visit_id: UUID = Field(foreign_key="visit.id", index=True)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
 
     # Relación
     visit: "Visit" = Relationship(back_populates="photos")

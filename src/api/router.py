@@ -5,6 +5,7 @@ from .v1.auth import router as auth_router
 from .v1.biometrics import router as biometrics_router
 from .v1.contributors import router as contributors_router
 from .v1.dashboard import router as dashboard_router
+from .v1.files import router as files_router
 from .v1.fiscals import router as fiscals_router
 from .v1.users import router as users_router
 from .v1.visits import router as visits_router
@@ -18,5 +19,6 @@ api_router.include_router(contributors_router, prefix="/contributors", tags=["co
 api_router.include_router(fiscals_router, prefix="/fiscals", tags=["fiscals"])
 api_router.include_router(visits_router, prefix="/visits", tags=["visits"])
 api_router.include_router(assets_router, prefix="/assets", tags=["assets"])
+api_router.include_router(files_router, prefix="/files", tags=["files"])
 api_router.include_router(dashboard_router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(ws_router, prefix="/ws", tags=["ws"])

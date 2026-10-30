@@ -1,0 +1,51 @@
+# Infraestructura de desarrollo local (on-premise LAN).
+# Solo bases de datos: el backend y el frontend se ejecutan en el host con uv / pnpm.
+#
+#   docker compose up -d
+#   docker compose logs -f
+#   docker compose down -v      # destruye los datos
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sac-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sac
+      POSTGRES_PASSWORD: sac_dev_password
+      POSTGRES_DB: sac
+    ports:
+      # 5432 libre en el host. Cambiar si colisiona con otro stack local.
+      - "5432:5432"
+    volumes:
+      - sac-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sac -d sac"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mysql:
+    image: mysql:8.0
+    container_name: sac-mysql
+    restart: unless-stopped
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: sac_root_password
+      MYSQL_DATABASE: sac
+      MYSQL_USER: sac
+      MYSQL_PASSWORD: sac_dev_password
+    ports:
+      # 3306 lo ocupa sgbn-mysql (proyecto SGBN). SAC usa 3307 para no interferir.
+      - "3307:3306"
+    volumes:
+      - sac-mysql-data:/var/lib/mysql
+      - ./docker/mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-usac", "-psac_dev_password"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  sac-postgres-data:
+  sac-mysql-data:

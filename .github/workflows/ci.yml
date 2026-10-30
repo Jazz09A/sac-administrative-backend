@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (pytest + ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --all-extras
+
+      # La suite es unitaria: usa repositorios falsos, no necesita Postgres ni MySQL.
+      # Los .env.example siguen siendo la referencia del contrato de configuración.
+      - name: Set dummy env
+        run: |
+          echo "DATABASE_URL=postgresql+asyncpg://u:p@localhost/db" >> "$GITHUB_ENV"
+          echo "MYSQL_DATABASE_URL=mysql+asyncmy://u:p@localhost/db" >> "$GITHUB_ENV"
+          echo "SECRET_KEY=ci-secret-key-placeholder-32-chars-min" >> "$GITHUB_ENV"
+          echo "AUTH_PERSON_ID=V00000000" >> "$GITHUB_ENV"
+          echo "AUTH_PASSWORD=ci-placeholder-password" >> "$GITHUB_ENV"
+          echo "ADMIN_EMAIL=admin@local" >> "$GITHUB_ENV"
+          echo "ENVIRONMENT=local" >> "$GITHUB_ENV"
+
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+
+      - name: Format check (black)
+        run: uv run black --check src tests
+
+      - name: Test
+        run: uv run pytest

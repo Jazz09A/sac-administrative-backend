@@ -175,3 +175,18 @@ Alta/edición/baja del catálogo: admin. Consulta y movimientos: operador.
 Eventos publicados desde visitas: `visit.created`, `visit.called`, `visit.closed`, `visit.exited`, `visit.updated`, más legado `visit.attended` y `visit.deleted`.
 
 Mensaje: `{ type, occurred_at, payload }`. `POST /ws/visits/test-notification` solo si `ENVIRONMENT` es local/dev.
+
+## 11. Timestamps y zona horaria
+
+| Dato | Tipo | Zona |
+|------|------|------|
+| Columnas `timestamp` (BD) | `timestamp without time zone` | UTC naive |
+| `entry_date` / `entry_time` / `exit_date` / `exit_time` (BD) | `date` / `time` | hora local de la sede (America/Caracas) |
+| Timestamps en la API (JSON) | ISO 8601 con offset | UTC (`...Z`) |
+
+Reglas:
+
+- El dominio trabaja con datetimes **aware** en UTC (`datetime.now(UTC)`). La columna es naive: `UtcNaiveDateTime` (`src/core/datetime_type.py`) normaliza en el *bind* y devuelve UTC con offset en el *read*.
+- Escribir un datetime con tz en una columna naive rompe asyncpg (`invalid input for query argument $1 ... can't subtract offset-naive and offset-aware datetimes`) → 500 sin headers CORS. **Toda columna datetime del ORM usa `UtcNaiveDateTime`.**
+- La API siempre devuelve offset explícito: un timestamp sin zona es ambiguo y el browser lo parsea como hora local (`Date.parse`), lo que corre los cronómetros de la taquilla.
+- `entry_*` / `exit_*` son hora de la sede, no UTC: se calculan con `VENEZUELA_TZ`.
