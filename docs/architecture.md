@@ -17,6 +17,8 @@ Storage **local por defecto**. S3/Supabase no son obligatorios.
 | JWT en biometrics, visits, contributors, dashboard, fiscals, WS | Ticket térmico |
 | LBPH + recortes periocular/nariz | ArcFace / GPU |
 | `create_all` + unique index de ticket al arranque | Migraciones Alembic versionadas en git |
+| Escaneo de documentos en garita (`/gate/scan`) | ArcFace / GPU |
+| Tesseract del sistema (o motor interno de respaldo) | OCR en la nube / API externa |
 
 `alembic/` está gitignored. `create_all` **no ALTER** un Postgres ya creado: columnas nuevas (p. ej. `ticket_no`, `cedula`) y nullability de `Contributor.rif`/`name` y `Visit.reason` no aparecen solas en una base vieja. Recrear Postgres o ALTER manual.
 
@@ -72,8 +74,8 @@ erDiagram
 
 | Capa | Rol | Ejemplos |
 |------|-----|----------|
-| API | Rutas FastAPI | `src/api/v1/{auth,visits,biometrics,ws,...}.py` |
-| Servicios | Flujo de negocio | `VisitService`, `services/biometrics/` |
+| API | Rutas FastAPI | `src/api/v1/{auth,visits,biometrics,scanning,ws,...}.py` |
+| Servicios | Flujo de negocio | `VisitService`, `services/biometrics/`, `services/scanning/` |
 | Repositorios | Postgres / disco | `visit_postgres_repository`, `local_repository` |
 | Modelos | SQLModel | `visit`, `contributor`, `face_template`, `user` |
 | Core | Config, JWT, DB | `config.py`, `security.py`, `database.py` |
@@ -132,6 +134,62 @@ No hay RIF sintético `TEMP-`/`PEND-` en el flujo.
 - Hint `glasses` filtra plantillas con flag glasses
 - Ambos ojos no visibles → `needs_document` + `fallback=cedula_rif` (el kiosko pide solo cédula)
 - Motor: OpenCV LBPH. No ArcFace/GPU
+
+---
+
+## 8bis. Escaneo de documentos (garita)
+
+**Es una forma más de ingreso.** Convive con la biometría facial (`/biometrics`) y con la captura manual de cédula del kiosko. No reemplaza ninguno de los dos.
+
+**Feature flag `SCAN_ENABLED` (default `false`).** El flag vive solo en el backend:
+
+| Estado | `/scanning/capabilities` | `/scanning/resolve`, `/scanning/ocr` | Consola |
+|---|---|---|---|
+| `SCAN_ENABLED=false` | 200 con `enabled: false` | **403** | Esconde la estación y el acceso en el menú |
+| `SCAN_ENABLED=true` | 200 con `enabled: true` | 200/201 | Muestra la estación `/gate/scan` |
+
+La consola (`components/providers/scan-feature-provider.tsx`) consulta `capabilities` y es **fail-closed**: si la consulta falla, la estación se considera apagada. Se enciende/apaga **sin recompilar el frontend**.
+
+```
+┌──────────── navegador ────────────┐        ┌────────────── servidor ──────────────┐
+│ cámara trasera + linterna ON       │        │                                    │
+│   ├─ código 2D  → jsQR (local)     │        │                                    │
+│   │     └─ texto del identificador │───────▶│ POST /scanning/resolve             │
+│   └─ recorte guía + compresión    │        │   └─ cruce con contributor/fiscals  │
+│         └─ JPEG ≤ 256 KB           │───────▶│ POST /scanning/ocr                 │
+│                                      │        │   └─ grises + umbral → OCR → cruce │
+└──────────────────────────────────────┘        └────────────────────────────────────┘
+```
+
+Decisiones de diseño:
+
+- **Cero streaming.** El cliente nunca envía video: una sola imagen estática por lectura, recortada a la guía visual y comprimida a unos pocos decenas de KB.
+- **Código 2D resuelto en el borde.** La decodificación (jsQR) ocurre en el dispositivo; al servidor solo llega el texto. No hay petición de red para *interpretar* el código.
+- **Validación atómica.** El identificador extraído se cruza contra la base en el mismo ciclo que lo produce: una ida al servidor, una respuesta con la decisión de acceso.
+- **OCR restringido.** Lista blanca de caracteres fiscales (`A-Z0-9-`). Se ignoran nombres, fechas, firmas y firmas manuscritas.
+- **Limpieza previa.** Escala de grises + dos umbrales de contraste extremo (adaptativo y Otsu); el motor prueba ambos y gana el que produce un identificador válido.
+
+Motores de OCR (`SCAN_OCR_ENGINE`):
+
+| Motor | Qué es | Cuándo |
+|---|---|---|
+| `tesseract` | Binario del sistema, invocado por `subprocess` (sin dependencias de Python) | Recomendado. Requiere `dnf install tesseract tesseract-langpack-spa tesseract-langpack-eng` |
+| `builtin` | Solo OpenCV + NumPy: segmentación por componentes conexos + plantillas de `cv2.putText` + búsqueda de haz con gramática de identificadores | Respaldo cuando el host no tiene Tesseract |
+
+`auto` (default) usa Tesseract si el binario está y cae al motor interno si no.
+
+Políticas de decisión (ver `src/services/scanning/service.py`):
+
+- Código 2D / captura manual → identificador exacto. Sin ficha previa se permite igual: la garita la crea al registrar el ingreso.
+- OCR → lectura probabilística. Sin coincidencia se **niega** (fail closed) y el operador reintenta o escribe la cédula.
+- La base de datos manda: si la ficha existe, se permite aunque el dígito verificador del RIF no cuadre.
+
+Identificadores (`src/services/scanning/identifiers.py`):
+
+- Cédula: 6 a 8 dígitos.
+- RIF: letra + 8 dígitos + verificador, canónico `X-########-#`. Verificador por módulo 11 de la SENIAT (prefijo V=4, E=8, J=12, P=16, G=20, C=24; pesos 3,2,7,6,5,4,3,2).
+
+El frontend vive en `sac-access-control/` (`/gate/scan`, `lib/scan/`, `components/scan/`).
 
 ## 9. Tiempo real
 

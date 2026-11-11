@@ -15,7 +15,8 @@ from sqlmodel import select
 
 from src.core.config import Settings, get_settings
 from src.core.database import get_db
-from src.core.security import require_admin, require_operator
+from src.core.security import CurrentUser, get_current_user, require_admin, require_operator
+from src.crud.areas import get_user_area_by_person_id
 from src.infrastructure.postgres.contributor_postgres_repository import (
     PostgresContributorRepository,
 )
@@ -42,12 +43,24 @@ from src.models.visit import (
     VisitUpdateExit,
     VisitWithPhotosPublic,
 )
+from src.models.visit_audit import (
+    ActiveAttentionResponse,
+    AreaReportResponse,
+    OfficerReportResponse,
+    ReversalReportResponse,
+    VisitActionIn,
+    VisitActionPublic,
+    VisitAuditPublic,
+    VisitTransitionIn,
+)
 from src.realtime.visit_ws_manager import visit_ws_manager
 from src.services.photo_service import PhotoService
 from src.services.visit_service import (
     ContributorRifConflict,
     VisitFlowError,
     VisitService,
+    VisitStatusConflict,
+    resolve_queue_department,
     resolve_visit_list_entry_date,
 )
 
@@ -99,6 +112,41 @@ def _visit_names_update(visit: Visit) -> dict[str, str | None]:
         "contributor_cedula": contributor.cedula if contributor else None,
         "contributor_rif": contributor.rif if contributor else None,
     }
+
+
+def _visit_service(
+    db: AsyncSession,
+    *,
+    with_audit: bool = False,
+) -> VisitService:
+    """Fábrica del servicio. `with_audit=True` monta el repositorio de
+    auditoría: lo exigen transition/audit/actions (toda transición se audita)."""
+    from src.infrastructure.postgres.visit_audit_postgres_repository import (
+        PostgresVisitAuditRepository,
+    )
+
+    return VisitService(
+        contributor_repo=PostgresContributorRepository(db),
+        fiscal_repo=PostgresFiscalRepository(db),
+        visit_repo=PostgresVisitRepository(db),
+        audit_repo=PostgresVisitAuditRepository(db) if with_audit else None,
+    )
+
+
+async def _resolve_actor(
+    db: AsyncSession, current_user: CurrentUser
+) -> tuple[str, str | None]:
+    """Cédula + nombre del funcionario. El nombre queda como snapshot en la
+    auditoría: los reportes de 'quién atendió' salen de aquí."""
+    from src.crud.users import get_user_by_person_id
+
+    try:
+        user = await get_user_by_person_id(db, current_user.person_id)
+    except SQLAlchemyError:
+        user = None
+    if user is None:
+        return current_user.person_id, None
+    return current_user.person_id, user.full_name
 
 
 async def _build_visit_with_photos(
@@ -416,14 +464,55 @@ async def list_visit_history(
 @router.get("/queue", response_model=list[VisitPublic])
 async def list_visit_queue(
     db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
     department: str | None = None,
 ) -> list[VisitPublic]:
+    """Cola FIFO del área.
+
+    Si el funcionario tiene un área adscrita, el servidor la impone y
+    **ignora cualquier `department` del cliente**: nadie puede abrir la
+    cola de un área ajena.
+    """
     service = VisitService(
         contributor_repo=PostgresContributorRepository(db),
         fiscal_repo=PostgresFiscalRepository(db),
         visit_repo=PostgresVisitRepository(db),
     )
-    visits = await service.list_queue(department=department)
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    effective_department = resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=department,
+    )
+    visits = await service.list_queue(department=effective_department)
+    return [
+        VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+        for visit in visits
+    ]
+
+
+@router.get("/board", response_model=list[VisitPublic])
+async def list_visit_board(
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+    department: str | None = None,
+    entry_date: date | None = None,
+) -> list[VisitPublic]:
+    """Tablero Kanban del día: los 6 estados operativos.
+
+    Mismo contrato de área que `/queue`: el área adscrita del funcionario
+    la impone el servidor. `finalizado` se limita al día solicitado.
+    """
+    service = _visit_service(db)
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    effective_department = resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=department,
+    )
+    if entry_date is None:
+        entry_date = _venezuela_today()
+    visits = await service.list_board(
+        department=effective_department, entry_date=entry_date
+    )
     return [
         VisitPublic.model_validate(visit, update=_visit_names_update(visit))
         for visit in visits
@@ -443,6 +532,127 @@ async def visit_day_metrics(
         visit_repo=PostgresVisitRepository(db),
     )
     return await service.day_metrics(target_date)
+
+
+@router.get("/reports/areas", response_model=AreaReportResponse)
+async def areas_report(
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+    fecha_desde: date | None = None,
+    fecha_hasta: date | None = None,
+    departamento: str | None = None,
+) -> AreaReportResponse:
+    """Reporte por área: volúmenes por estado y tiempos promedio.
+
+    Mismo contrato de área que `/queue`: el funcionario con área adscrita
+    solo ve su área; admin/manager puede filtrar o ver todas.
+    """
+    if fecha_desde is None and fecha_hasta is None:
+        today_ve = _venezuela_today()
+        fecha_desde = today_ve
+        fecha_hasta = today_ve
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    effective_department = resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=departamento,
+    )
+    service = _visit_service(db, with_audit=True)
+    try:
+        items = await service.report_areas(
+            date_from=fecha_desde,
+            date_to=fecha_hasta,
+            department=effective_department,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    return AreaReportResponse(
+        date_from=fecha_desde,
+        date_to=fecha_hasta,
+        items=items,
+    )
+
+
+@router.get("/reports/officers", response_model=OfficerReportResponse)
+async def officers_report(
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+    fecha_desde: date | None = None,
+    fecha_hasta: date | None = None,
+) -> OfficerReportResponse:
+    """Reporte por funcionario: cuántas personas atendió y sus tiempos.
+
+    Quien llamó atiende: el actor se deriva de la auditoría de transiciones.
+    """
+    if fecha_desde is None and fecha_hasta is None:
+        today_ve = _venezuela_today()
+        fecha_desde = today_ve
+        fecha_hasta = today_ve
+    service = _visit_service(db, with_audit=True)
+    try:
+        items = await service.report_officers(
+            date_from=fecha_desde, date_to=fecha_hasta
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    return OfficerReportResponse(date_from=fecha_desde, date_to=fecha_hasta, items=items)
+
+
+@router.get("/reports/reversals", response_model=ReversalReportResponse)
+async def reversals_report(
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+    fecha_desde: date | None = None,
+    fecha_hasta: date | None = None,
+    departamento: str | None = None,
+) -> ReversalReportResponse:
+    """Reversiones auditadas del rango: quién movió hacia atrás y por qué."""
+    if fecha_desde is None and fecha_hasta is None:
+        today_ve = _venezuela_today()
+        fecha_desde = today_ve
+        fecha_hasta = today_ve
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    effective_department = resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=departamento,
+    )
+    service = _visit_service(db, with_audit=True)
+    try:
+        items = await service.list_reversals(
+            date_from=fecha_desde,
+            date_to=fecha_hasta,
+            department=effective_department,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    return ReversalReportResponse(
+        date_from=fecha_desde,
+        date_to=fecha_hasta,
+        total=len(items),
+        items=items,
+    )
+
+
+@router.get("/live/active", response_model=ActiveAttentionResponse)
+async def live_active_attention(
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+    departamento: str | None = None,
+) -> ActiveAttentionResponse:
+    """Vista en vivo 'quién atiende qué': funcionario + contribuyente por área.
+
+    Panel de gerencia: sin datos sensibles, solo nombres y área.
+    """
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    effective_department = resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=departamento,
+    )
+    service = _visit_service(db, with_audit=True)
+    try:
+        items = await service.live_active(department=effective_department)
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    return ActiveAttentionResponse(items=items)
 
 @router.get("/{visit_id}", response_model=VisitPublic | VisitWithPhotosPublic)
 async def get_visit_detail(
@@ -497,20 +707,28 @@ async def mark_visit_attended(
 
 
 @router.patch("/{visit_id}/call", response_model=VisitPublic)
-async def call_visit(visit_id: UUID, db: DbSession) -> VisitPublic:
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+async def call_visit(
+    visit_id: UUID,
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> VisitPublic:
+    service = _visit_service(db, with_audit=True)
+    person_id, full_name = await _resolve_actor(db, current_user)
     try:
-        visit = await service.call(visit_id)
+        visit = await service.call(visit_id, actor_person_id=person_id, actor_name=full_name)
     except VisitFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
     response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
     await visit_ws_manager.publish("visit.called", response)
+    await visit_ws_manager.publish("visit.transitioned", {
+        "visit_id": str(visit_id),
+        "from_status": "espera",
+        "to_status": visit.status.value,
+        "department": visit.department,
+        "actor_person_id": person_id,
+    })
     return response
 
 
@@ -540,20 +758,31 @@ async def intake_visit(visit_id: UUID, body: VisitIntake, db: DbSession) -> Visi
 
 
 @router.patch("/{visit_id}/close", response_model=VisitPublic)
-async def close_visit(visit_id: UUID, body: VisitClose, db: DbSession) -> VisitPublic:
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+async def close_visit(
+    visit_id: UUID,
+    body: VisitClose,
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> VisitPublic:
+    service = _visit_service(db, with_audit=True)
+    person_id, full_name = await _resolve_actor(db, current_user)
     try:
-        visit = await service.close(visit_id, body)
+        visit = await service.close(
+            visit_id, body, actor_person_id=person_id, actor_name=full_name
+        )
     except VisitFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
     response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
     await visit_ws_manager.publish("visit.closed", response)
+    await visit_ws_manager.publish("visit.transitioned", {
+        "visit_id": str(visit_id),
+        "from_status": "en_atencion",
+        "to_status": visit.status.value,
+        "department": visit.department,
+        "actor_person_id": person_id,
+    })
     return response
 
 
@@ -582,16 +811,18 @@ async def update_visit(
 
 @router.patch("/{visit_id}/exit", response_model=VisitPublic)
 async def register_salida(
-    visit_id: UUID, exit_data: VisitUpdateExit, db: AsyncSession = Depends(get_db)
+    visit_id: UUID,
+    exit_data: VisitUpdateExit,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
 ) -> VisitPublic:
     """Registra salida desde espera/en_atencion/atendido/incompleto/remitido."""
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db, with_audit=True)
+    person_id, full_name = await _resolve_actor(db, current_user)
     try:
-        visit = await service.register_exit(visit_id, exit_data)
+        visit = await service.register_exit(
+            visit_id, exit_data, actor_person_id=person_id, actor_name=full_name
+        )
     except VisitFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not visit:
@@ -601,7 +832,129 @@ async def register_salida(
         update=_visit_names_update(visit),
     )
     await visit_ws_manager.publish("visit.exited", response)
+    await visit_ws_manager.publish("visit.transitioned", {
+        "visit_id": str(visit_id),
+        "from_status": "en_atencion",
+        "to_status": visit.status.value,
+        "department": visit.department,
+        "actor_person_id": person_id,
+    })
     return response
+
+
+@router.patch("/{visit_id}/transition", response_model=VisitPublic)
+async def transition_visit(
+    visit_id: UUID,
+    body: VisitTransitionIn,
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> VisitPublic:
+    """Transición de estado con matriz + auditoría.
+
+    - Adelante: permitido sin razón.
+    - Atrás/lateral: exige `reason` (>= 10 chars) y se audita como reversión.
+    - Desde `finalizado` no se puede mover (cerrado irreversible).
+    - `expected_status` protege contra arrastres obsoletos del tablero (409).
+    """
+    service = _visit_service(db, with_audit=True)
+    person_id, full_name = await _resolve_actor(db, current_user)
+    try:
+        outcome = await service.transition(
+            visit_id,
+            to_status=body.to_status,
+            reason=body.reason,
+            expected_status=body.expected_status,
+            actor_person_id=person_id,
+            actor_name=full_name,
+        )
+    except VisitStatusConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except VisitFlowError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not outcome:
+        raise HTTPException(status_code=404, detail="Visita no encontrada")
+    visit = outcome.visit
+    response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+    # Meta enriquecida: el tablero de gerencia usa área, actor y reversión
+    # sin reconsultar la auditoría.
+    await visit_ws_manager.publish("visit.transitioned", {
+        "visit_id": str(visit_id),
+        "from_status": outcome.from_status,
+        "to_status": outcome.to_status,
+        "department": visit.department,
+        "actor_person_id": outcome.actor_person_id,
+        "actor_name": outcome.actor_name,
+        "is_reversal": outcome.is_reversal,
+    })
+    await visit_ws_manager.publish("visit.updated", response)
+    return response
+
+
+@router.get("/{visit_id}/audit", response_model=VisitAuditPublic)
+async def get_visit_audit(
+    visit_id: UUID,
+    db: DbSession,
+) -> VisitAuditPublic:
+    """Historia completa de la visita: transiciones (con reversiones y sus
+    razones) + bitácora de trámites, cronológicas."""
+    service = _visit_service(db, with_audit=True)
+    try:
+        audit = await service.audit(visit_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    if audit is None:
+        raise HTTPException(status_code=404, detail="Visita no encontrada")
+    return VisitAuditPublic.model_validate(
+        audit,
+        update={"visit_id": visit_id},
+    )
+
+
+@router.post(
+    "/{visit_id}/actions",
+    response_model=VisitActionPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_visit_action(
+    visit_id: UUID,
+    body: VisitActionIn,
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> VisitActionPublic:
+    """Bitácora del trámite: acción libre con hora y autor."""
+    service = _visit_service(db, with_audit=True)
+    person_id, full_name = await _resolve_actor(db, current_user)
+    try:
+        action = await service.record_action(
+            visit_id,
+            action=body.action,
+            detail=body.detail,
+            actor_person_id=person_id,
+            actor_name=full_name,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    if action is None:
+        raise HTTPException(status_code=404, detail="Visita no encontrada")
+    return VisitActionPublic.model_validate(action)
+
+
+@router.get("/{visit_id}/actions", response_model=list[VisitActionPublic])
+async def list_visit_actions(
+    visit_id: UUID,
+    db: DbSession,
+) -> list[VisitActionPublic]:
+    """Bitácora cronológica del trámite."""
+    service = _visit_service(db, with_audit=True)
+    try:
+        audit = await service.audit(visit_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    if audit is None:
+        raise HTTPException(status_code=404, detail="Visita no encontrada")
+    return [
+        VisitActionPublic.model_validate(action) for action in audit["actions"]
+    ]
 
 
 @router.delete("/{visit_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

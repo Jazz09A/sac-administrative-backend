@@ -82,3 +82,10 @@ class PostgresFiscalRepository(FiscalRepository):
             select(Fiscal).where(Fiscal.external_id == external_id.strip())
         )
         return result.scalar_one_or_none()
+
+    async def get_by_person_id(self, person_id: int) -> Fiscal | None:
+        """Funcionario de la SENIAT identificado por su cédula."""
+        result = await self.session.execute(
+            select(Fiscal).where(Fiscal.person_id == person_id).limit(1)
+        )
+        return result.scalars().first()

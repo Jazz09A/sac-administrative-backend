@@ -3,11 +3,11 @@ Auth: login MVP (usuario/contraseña en variables de entorno).
 Última mod: 2026-04-21 | JWT HS256 vía security.create_access_token. Agregado endpoint /me.
 """
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
-from fastapi import APIRouter, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
-from fastapi import Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
 from src.core.database import get_db
@@ -18,7 +18,13 @@ from src.core.security import (
     get_current_user,
     verify_password,
 )
-from src.crud.users import get_user_by_email, get_user_by_person_id, update_last_login, update_refresh_token
+from src.crud.areas import get_user_area
+from src.crud.users import (
+    get_user_by_email,
+    get_user_by_person_id,
+    update_last_login,
+    update_refresh_token,
+)
 
 router = APIRouter()
 settings = get_settings()
@@ -44,6 +50,8 @@ class MeResponse(BaseModel):
     role: str
     username: str
     person_id: str
+    area: Optional[str] = None
+    area_id: Optional[int] = None
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -94,6 +102,7 @@ async def get_me(
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
+    area = await get_user_area(db, user.id)
     return MeResponse(
         id=str(user.id),
         fullName=user.full_name,
@@ -101,4 +110,6 @@ async def get_me(
         role=user.role,
         username=user.person_id,
         person_id=user.person_id,
+        area=area.name if area else None,
+        area_id=area.id if area else None,
     )

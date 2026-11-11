@@ -12,7 +12,12 @@ from sqlmodel import select
 from src.domain.repositories.visit_repository import VisitRepository
 from src.models.contributor import Contributor
 from src.models.fiscal import Fiscal
-from src.models.visit import Visit, VisitStatus, format_ticket_no
+from src.models.visit import (
+    BOARD_STATUSES,
+    Visit,
+    VisitStatus,
+    format_ticket_no,
+)
 
 
 class PostgresVisitRepository(VisitRepository):
@@ -237,7 +242,33 @@ class PostgresVisitRepository(VisitRepository):
             Visit.status.in_([VisitStatus.ESPERA, VisitStatus.EN_ATENCION]),
         )
         if department is not None:
-            statement = statement.where(Visit.department == department)
+            # Insensible a mayúsculas: el área vive en `areas` y las visitas
+            # históricas pueden traer el nombre con otra capitalización.
+            statement = statement.where(
+                func.lower(Visit.department) == func.lower(department)
+            )
+        statement = statement.order_by(Visit.created_at.asc())
+        result = await self.session.execute(statement)
+        return list(result.scalars().all())
+
+    async def list_board(
+        self, *, department: str | None = None, entry_date: date | None = None
+    ) -> list[Visit]:
+        """Visitas del tablero Kanban: los 6 estados operativos del día.
+
+        `finalizado` se limita al mismo día: la columna archivada no debe
+        arrastrar el histórico completo.
+        """
+        statement = self._with_relations(select(Visit)).where(
+            Visit.deleted_at.is_(None),
+            Visit.status.in_(BOARD_STATUSES),
+        )
+        if entry_date is not None:
+            statement = statement.where(Visit.entry_date == entry_date)
+        if department is not None:
+            statement = statement.where(
+                func.lower(Visit.department) == func.lower(department)
+            )
         statement = statement.order_by(Visit.created_at.asc())
         result = await self.session.execute(statement)
         return list(result.scalars().all())
@@ -247,5 +278,37 @@ class PostgresVisitRepository(VisitRepository):
             Visit.deleted_at.is_(None),
             Visit.entry_date == target_date,
         )
+        result = await self.session.execute(statement)
+        return list(result.scalars().all())
+
+    async def list_by_entry_date_range(
+        self,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        department: str | None = None,
+    ) -> list[Visit]:
+        statement = self._with_relations(select(Visit)).where(Visit.deleted_at.is_(None))
+        if date_from is not None:
+            statement = statement.where(Visit.entry_date >= date_from)
+        if date_to is not None:
+            statement = statement.where(Visit.entry_date <= date_to)
+        if department is not None:
+            statement = statement.where(
+                func.lower(Visit.department) == func.lower(department)
+            )
+        result = await self.session.execute(statement)
+        return list(result.scalars().all())
+
+    async def list_active(self, *, department: str | None = None) -> list[Visit]:
+        statement = self._with_relations(select(Visit)).where(
+            Visit.deleted_at.is_(None),
+            Visit.status == VisitStatus.EN_ATENCION,
+        )
+        if department is not None:
+            statement = statement.where(
+                func.lower(Visit.department) == func.lower(department)
+            )
+        statement = statement.order_by(Visit.called_at.asc())
         result = await self.session.execute(statement)
         return list(result.scalars().all())

@@ -30,6 +30,28 @@ async def lifespan(_: FastAPI):
     except Exception as exc:
         # Allow API startup even if DB is temporarily unavailable.
         _conditional_log(f"Database init skipped during startup: {exc}")
+
+    # Guarda del broadcaster in-process (F3.5): el broadcast de WS vive en la
+    # memoria de ESTE proceso. Con más de un worker cada proceso tendría su
+    # propio set de conexiones y los eventos no cruzarían entre workers.
+    import os
+
+    workers_env = (
+        os.environ.get("UVICORN_WORKERS")
+        or os.environ.get("WEB_CONCURRENCY")
+        or "1"
+    )
+    try:
+        if int(workers_env) > 1:
+            logger.warning(
+                "Workers=%s > 1 con broadcaster in-process: los eventos WS solo "
+                "llegarán a las conexiones de cada worker. Migra a LISTEN/NOTIFY "
+                "(interfaz Broadcaster) o despliega con 1 worker.",
+                workers_env,
+            )
+    except ValueError:
+        pass
+
     yield
 
 

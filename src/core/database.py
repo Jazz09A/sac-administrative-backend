@@ -9,12 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlmodel import SQLModel
 
 # Ensure SQLModel registry loads all mapped classes.
+import src.models.area  # noqa: F401
 import src.models.contributor  # noqa: F401
 import src.models.face_template  # noqa: F401
 import src.models.fiscal  # noqa: F401
 import src.models.photo  # noqa: F401
 import src.models.user  # noqa: F401
 import src.models.visit  # noqa: F401
+import src.models.visit_audit  # noqa: F401
 
 from .config import get_settings
 

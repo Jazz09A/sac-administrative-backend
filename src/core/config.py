@@ -66,6 +66,26 @@ class Settings(BaseSettings):
     # CORS - se guarda como string crudo, se parsea en main.py
     ALLOWED_ORIGINS: str = ""
 
+    # Módulo de escaneo de documentos (garita) — on-premise, sin servicios externos.
+    # Feature flag: con SCAN_ENABLED=false el módulo entero queda apagado
+    # (las rutas de lectura responden 403 y la consola oculta la estación).
+    SCAN_ENABLED: bool = False
+    # SCAN_OCR_ENGINE: auto | tesseract | builtin | off
+    SCAN_OCR_ENGINE: str = "auto"
+    # Ruta absoluta al binario tesseract. Vacío = buscar en PATH.
+    SCAN_OCR_TESSERACT_CMD: str = ""
+    SCAN_OCR_LANG: str = "spa+eng"
+    # Lista blanca del motor OCR: solo caracteres de identificadores fiscales.
+    SCAN_OCR_WHITELIST: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+    # Page segmentation modes de tesseract, en orden de preferencia.
+    SCAN_OCR_PSM: str = "6,11"
+    # Confianza mínima (0..1) para dar por válida una lectura OCR.
+    # El filtro real de acceso es el cruce contra la base de datos: este valor
+    # solo descarta lecturas que ni siquiera vale la pena mostrar.
+    SCAN_MIN_CONFIDENCE: float = 0.35
+    # Tope de bytes para la imagen recortada que envía el cliente.
+    SCAN_MAX_UPLOAD_BYTES: int = 262144
+
     @model_validator(mode="after")
     def validate_storage_settings(self) -> "Settings":
         provider = self.STORAGE_PROVIDER.strip().lower()

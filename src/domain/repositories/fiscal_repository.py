@@ -20,3 +20,6 @@ class FiscalRepository(Protocol):
 
     async def get_by_external_id(self, external_id: str) -> Fiscal | None:
         """Return fiscal by external UUID/id from source system."""
+
+    async def get_by_person_id(self, person_id: int) -> Fiscal | None:
+        """Return fiscal by cédula (person_id) of the officer."""

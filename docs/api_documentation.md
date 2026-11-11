@@ -90,6 +90,25 @@ No hay query `?rif=` en el listado (el search es por path).
 
 ---
 
+## Areas (lectura = operador; escritura = admin)
+
+Catálogo de áreas (antes: departamentos hardcodeados). Tablas nuevas `areas` + `user_areas` (sin ALTER). El área **manda** la cola: el funcionario adscrito no puede abrir el área ajena (`resolve_queue_department`).
+
+| Método | Ruta | Auth extra | Notas |
+|--------|------|------------|--------|
+| GET | `/api/v1/areas` | operador | `include_inactive` opcional (default `false`) |
+| POST | `/api/v1/areas` | **admin** | `{ "name", "description"? }`; `409` si el nombre ya existe |
+| PATCH | `/api/v1/areas/{area_id}` | **admin** | `AreaUpdate` parcial; `404` si no existe |
+| DELETE | `/api/v1/areas/{area_id}` | **admin** | Desactivación lógica (`active=false`), 204 |
+| GET | `/api/v1/areas/assignments` | **admin** | Usuarios con su área adscrita |
+| GET | `/api/v1/areas/assignments/{user_id}` | **admin** | 404 si no tiene adscripción |
+| PUT | `/api/v1/areas/assignments/{user_id}` | **admin** | `{ "area_id" }`; re-adscribe; `404` si usuario/área inexistente o inactiva |
+| DELETE | `/api/v1/areas/assignments/{user_id}` | **admin** | 204; `404` si no hay adscripción |
+
+`GET /auth/me` incluye `area` + `area_id` (null si no adscrito).
+
+---
+
 ## Visits (operador; delete = admin)
 
 Router `/visits` con `require_operator` en el router. Soft delete: `deleted_at`; listados operativos lo excluyen.
@@ -126,7 +145,11 @@ Historial paginado. Default `incluir_finalizados=true` (todas las no borradas). 
 
 ### GET `/api/v1/visits/queue`
 
-Cola operativa (`department` opcional).
+Cola operativa (`department` opcional). El área adscrita del funcionario **impone** el servidor: el `department` del cliente se ignora.
+
+### GET `/api/v1/visits/board`
+
+Tablero Kanban del día: los 6 estados operativos (`BOARD_STATUSES`). Filtros: `department`, `entry_date` (default hoy VE). `finalizado` se limita al día solicitado (la columna archivada no arrastra el histórico). Mismo contrato de área que `/queue`.
 
 ### GET `/api/v1/visits/metrics`
 
@@ -135,6 +158,22 @@ Métricas del día (`target_date` opcional, default hoy VE): `waiting`, `in_serv
 ### GET `/api/v1/visits/reports/fiscals`
 
 Reporte por fiscal. Si no hay fechas, rango = hoy VE. Filtros: `fiscal_id`, `status_filter` (coma), `contributor_name`, `rif`, `fiscal_status`, `date_from`, `date_to`, `q`, `skip`, `limit`.
+
+### GET `/api/v1/visits/reports/areas`
+
+Reporte por área del rango (`fecha_desde`, `fecha_hasta`; default hoy VE). `departamento` opcional — el funcionario adscrito solo ve su área. Ítems: `department`, `total`, `esperas`, `en_atencion`, `cerradas` (atendido/incompleto/remitido), `finalizadas`, `avg_wait_seconds`, `avg_attention_seconds`.
+
+### GET `/api/v1/visits/reports/officers`
+
+Reporte por funcionario. **Quien llamó atiende**: el actor se deriva de la transición `espera → en_atencion` en `visit_transitions` (si la visita fue revertida y re-llamada, vale la última). Ítems: `actor_person_id`, `actor_name`, `atenciones`, `avg_wait_seconds`, `avg_attention_seconds`, ordenados por `atenciones` desc.
+
+### GET `/api/v1/visits/reports/reversals`
+
+Reversiones auditadas del rango (`fecha_desde`, `fecha_hasta`, `departamento` — mismo contrato de área). Ítems: `transition_id`, `visit_id`, `ticket_no`, `department`, `contributor_name`, `from_status`, `to_status`, `reason`, `actor_person_id`, `actor_name`, `created_at`. Respuesta incluye `total`.
+
+### GET `/api/v1/visits/live/active`
+
+Vista en vivo “quién atiende qué”: visitas en `en_atencion` con `department`, `contributor_name`, `actor_person_id`/`actor_name` (última llamada) y `called_at`. Solo nombres, sin datos sensibles. `departamento` opcional + contrato de área de `/queue`.
 
 ### GET `/api/v1/visits/{visit_id}`
 
@@ -159,6 +198,30 @@ Siempre deja status `finalizado` + `exit_at`. Permitido desde `espera|en_atencio
 ### PATCH `/api/v1/visits/{visit_id}/attend`
 
 Legado: `espera` → `atendido`. Evento `visit.attended`. **No usar en taquilla nueva** (`/desk` llama `/call`, `/intake` y `/close`).
+
+### PATCH `/api/v1/visits/{visit_id}/transition`
+
+Transición genérica con **matriz + auditoría** (usada por el tablero Kanban). Body: `{ "to_status", "expected_status"?, "reason"? }`.
+
+- Adelante (`FORWARD`): permitido sin razón.
+- Atrás/lateral (`REVERSAL`): exige `reason` ≥ 10 caracteres y se audita con `is_reversal=true`.
+- Desde `finalizado`: prohibido (cierre irreversible).
+- `expected_status` (optimistic locking): si el estado actual difiere → `409`.
+- `400` en movimientos inválidos, `404` si la visita no existe.
+
+Publica `visit.transitioned` (meta: `from_status`, `to_status`, `department`, `actor_person_id`, `actor_name`, `is_reversal`) y `visit.updated`.
+
+### GET `/api/v1/visits/{visit_id}/audit`
+
+Historia completa: `transitions` (con reversiones, razones y autor) + `actions` (bitácora), ambas cronológicas. `404` si la visita no existe.
+
+### POST `/api/v1/visits/{visit_id}/actions`
+
+Bitácora libre del trámite. Body: `{ "action", "detail" }` (ambos obligatorios; no pueden quedar vacíos tras recortar). Responde `201` con `actor_person_id`, `actor_name` y `created_at`.
+
+### GET `/api/v1/visits/{visit_id}/actions`
+
+Bitácora cronológica del trámite (misma data que `audit.actions`).
 
 ### PATCH `/api/v1/visits/{visit_id}`
 
@@ -190,6 +253,86 @@ Comportamiento: boca ocluida → periocular; `glasses=true` filtra plantillas gl
 
 ---
 
+## Scanning (operador)
+
+Módulo de escaneo de identificaciones y certificados fiscales. Es una **forma
+adicional de ingreso** en garita: convive con `/biometrics` y con la captura
+manual de cédula. No reemplaza ninguno de los dos.
+
+El cliente **decodifica el código 2D en el dispositivo**: al servidor solo
+llega el texto del identificador. Para documentos que exigen lectura de texto,
+el cliente recorta la foto a la guía visual y la sube comprimida (JPEG, máx.
+`SCAN_MAX_UPLOAD_BYTES`, por defecto 256 KB).
+
+### GET `/api/v1/scanning/capabilities`
+
+Qué puede hacer el servidor. La interfaz lo consulta al abrir la estación
+para no ofrecer lecturas que el host no puede hacer.
+
+Respuesta: `enabled` (feature flag `SCAN_ENABLED`), `ocr_available` (bool),
+`ocr_engine` (`tesseract` | `builtin` | null), `code2d_client_side`,
+`max_upload_bytes`.
+
+Esta ruta **siempre** responde 200, aunque el módulo esté apagado: es la que
+la consola consulta para saber si mostrar la estación.
+
+### POST `/api/v1/scanning/resolve`
+
+Cruza un identificador ya decodificado contra la base de datos.
+
+**403** si `SCAN_ENABLED=false` (módulo apagado).
+
+Body: `{ "identifier": str, "document_type": "cedula"|"rif"|"certificate"|"unknown", "source": "code2d"|"ocr"|"manual" }`.
+
+Respuesta (`ScanDecision`):
+
+| Campo | Descripción |
+|---|---|
+| `allow` | Confirmación o negación de acceso |
+| `outcome` | Motivo (ver tabla) |
+| `identifier` | Valor canónico leído (`J-12345678-4`, `12345678`) |
+| `identifier_kind` | `cedula` \| `rif` \| `unknown` |
+| `source` | De dónde salió el identificador |
+| `confidence` | Confianza de la lectura (`null` si no hubo OCR) |
+| `contributor` | `{ id, cedula, rif, name }` o `null` |
+| `fiscal_officer` | La cédula pertenece a un funcionario de la SENIAT |
+| `readings` | Lecturas crudas del motor de OCR |
+
+Outcomes: `registered_contributor`, `unregistered_identifier`, `fiscal_officer`,
+`invalid_identifier`, `invalid_check_digit`, `not_found`, `low_confidence`,
+`ocr_unavailable`, `image_unreadable`.
+
+Política de acceso:
+
+- El RIF se busca con y sin guiones (`J-12345678-4` ≈ `J123456784`).
+- **Código 2D o captura manual**: el identificador es exacto. Si el
+  contribuyente no tiene ficha, se permite igual (`unregistered_identifier`)
+  porque la garita la crea al registrar el ingreso, igual que hace
+  `POST /visits/` con la cédula.
+- **OCR**: una lectura óptica sin coincidencia es probablemente una lectura mal
+  hecha, así que se **niega** (`unregistered_identifier`). El operador reintenta
+  o escribe la cédula a mano.
+- Un RIF con dígito verificador inválido se marca `invalid_check_digit`. Si la
+  ficha **sí** existe en la base, la base manda y se permite.
+
+### POST `/api/v1/scanning/ocr`
+
+multipart/form-data: `image` (JPEG/PNG/WEBP, sniff por magic bytes).
+
+**403** si `SCAN_ENABLED=false` (módulo apagado).
+
+El servidor limpia la imagen (escala de grises + umbral de contraste extremo),
+la lee con el motor de OCR restringido a la lista blanca de caracteres fiscales
+y cruza el resultado contra la base de datos **en el mismo ciclo**.
+
+Respuesta: la misma `ScanDecision` que `/resolve`, con `source: "ocr"` y
+`readings` poblado.
+
+Errores: `413` si la imagen supera `SCAN_MAX_UPLOAD_BYTES`; `422` si el
+formato no es JPG/PNG/WEBP.
+
+---
+
 ## Dashboard (operador)
 
 ### GET `/api/v1/dashboard/advanced`
@@ -208,9 +351,15 @@ Para ocupación/tiempos de cola usar `GET /visits/metrics`.
 
 Token: query `access_token` **o** header `Authorization: Bearer`. Si falta o el rol no es operador: cierra con código **4401**.
 
-Mensaje: `{ "type": "<evento>", "occurred_at": "<ISO UTC>", "payload": ... }`.
+**Scope por área (F3.5):** el servidor resuelve el área adscrita del usuario (case-insensitive). Funcionario adscrito → solo recibe eventos cuyo `department` coincide con su área; admin/manager sin adscripción → *overview* (recibe todo). Eventos sin `department` (p. ej. `visit.deleted`) llegan a todos.
 
-Eventos de flujo nuevo: `visit.created`, `visit.called`, `visit.closed`, `visit.exited`, `visit.updated`. También se publican `visit.attended` (legado `/attend`) y `visit.deleted`.
+Al conectar se envían `connected` y `board.snapshot` (las visitas visibles para ese scope). El servidor manda `heartbeat` cada 25 s para mantener viva la conexión (proxies/túneles). Si `UVICORN_WORKERS`/`WEB_CONCURRENCY` > 1 la app arranca con **aviso**: el broadcast vive en memoria del proceso.
+
+Mismo formato de mensaje: `{ "type": "<evento>", "occurred_at": "<ISO UTC>", "payload": ... }`.
+
+Eventos de flujo nuevo: `visit.created`, `visit.called`, `visit.closed`, `visit.exited`, `visit.updated`, `visit.transitioned` (meta: `from_status`, `to_status`, `department`, `actor_person_id`, `actor_name`, `is_reversal`). También se publican `visit.attended` (legado `/attend`) y `visit.deleted`.
+
+El cliente (`use-visit-live`) hace debounce de 250 ms por refresco y cae a sondeo cada 9 s si el socket no está vivo.
 
 ### POST `/api/v1/ws/visits/test-notification`
 

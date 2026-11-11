@@ -15,6 +15,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from src.models.contributor import Contributor, ContributorType
 from src.models.fiscal import Fiscal
 from src.models.visit import (
+    BOARD_STATUSES,
     EXIT_ALLOWED_STATUSES,
     ON_PREMISES_STATUSES,
     Visit,
@@ -292,6 +293,21 @@ class InMemoryVisitRepository:
         items.sort(key=lambda visit: visit.created_at or datetime.min)
         return items
 
+    async def list_board(
+        self, *, department: str | None = None, entry_date: date | None = None
+    ) -> list[Visit]:
+        items = [
+            visit
+            for visit in self._items.values()
+            if self._active(visit) and visit.status in BOARD_STATUSES
+        ]
+        if entry_date is not None:
+            items = [visit for visit in items if visit.entry_date == entry_date]
+        if department is not None:
+            items = [visit for visit in items if visit.department == department]
+        items.sort(key=lambda visit: visit.created_at or datetime.min)
+        return items
+
     async def list_by_entry_date(self, target_date: date) -> list[Visit]:
         return [
             visit
@@ -334,8 +350,31 @@ def _service() -> tuple[VisitService, InMemoryVisitRepository]:
         contributor_repo=FakeContributorRepository(),
         fiscal_repo=FakeFiscalRepository(),
         visit_repo=repo,
+        audit_repo=InMemoryAuditRepository(),
     )
     return service, repo
+
+
+class InMemoryAuditRepository:
+    """Auditoría en memoria: transition() siempre exige un auditoría repo."""
+
+    def __init__(self) -> None:
+        self.transitions: list[dict[str, Any]] = []
+        self.actions: list[dict[str, Any]] = []
+
+    async def record_transition(self, data: dict[str, Any]) -> Any:
+        self.transitions.append(dict(data))
+        return data
+
+    async def record_action(self, data: dict[str, Any]) -> Any:
+        self.actions.append(dict(data))
+        return data
+
+    async def list_transitions(self, visit_id: UUID) -> list[dict[str, Any]]:
+        return [row for row in self.transitions if row["visit_id"] == visit_id]
+
+    async def list_actions(self, visit_id: UUID) -> list[dict[str, Any]]:
+        return [row for row in self.actions if row["visit_id"] == visit_id]
 
 
 @pytest.mark.asyncio

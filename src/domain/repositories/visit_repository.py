@@ -71,5 +71,26 @@ class VisitRepository(Protocol):
     async def list_queue(self, *, department: str | None = None) -> list[Visit]:
         """Visitas en espera y en atención, FIFO por created_at."""
 
+    async def list_board(
+        self, *, department: str | None = None, entry_date: date | None = None
+    ) -> list[Visit]:
+        """Visitas del tablero Kanban: 6 estados operativos, filtradas por día."""
+
     async def list_by_entry_date(self, target_date: date) -> list[Visit]:
         """Visitas activas del día de ingreso (sin paginar)."""
+
+    async def list_by_entry_date_range(
+        self,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        department: str | None = None,
+    ) -> list[Visit]:
+        """Visitas no borradas dentro del rango de ingreso (sin paginar).
+
+        Base de los reportes por área: se agrega en el servicio para
+        reusar `visit_duration_metrics`.
+        """
+
+    async def list_active(self, *, department: str | None = None) -> list[Visit]:
+        """Visitas actualmente en atención (vista en vivo 'quién atiende qué')."""

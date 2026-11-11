@@ -165,6 +165,18 @@ ON_PREMISES_STATUSES = frozenset(
     }
 )
 
+# Estados que pintan el tablero Kanban (F3): los 5 activos + archivada.
+BOARD_STATUSES = frozenset(
+    {
+        VisitStatus.ESPERA,
+        VisitStatus.EN_ATENCION,
+        VisitStatus.ATENDIDO,
+        VisitStatus.INCOMPLETO,
+        VisitStatus.REMITIDO,
+        VisitStatus.FINALIZADO,
+    }
+)
+
 
 def format_ticket_no(entry_date: date, sequence: int) -> str:
     return f"T-{entry_date.strftime('%Y%m%d')}-{sequence:04d}"

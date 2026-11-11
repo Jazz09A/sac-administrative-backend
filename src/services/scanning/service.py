@@ -1,0 +1,438 @@
+"""
+Servicio de escaneo: resuelve el identificador leído contra la base de datos.
+
+La "validación atómica" del plan de arquitectura se cumple aquí: el mismo
+ciclo que extrae el identificador (de un código 2D decodificado en el
+dispositivo o de una lectura OCR) lo cruza contra los registros y devuelve la
+confirmación o negación de acceso. No hay una segunda ida al servidor.
+
+Reglas de decisión:
+
+- El identificador debe ser una cédula o un RIF con formato válido.
+- Si el contribuyente existe, el acceso se autoriza y se devuelven sus datos.
+- Si no existe, el acceso **no** se bloquea: la garita crea la ficha al
+  registrar el ingreso (igual que ya hace ``POST /visits/`` con la cédula).
+  La respuesta lo marca como ``unregistered_identifier`` para que la interfaz
+  lo advierta.
+- Un RIF cuyo dígito verificador no cuadra es casi siempre una lectura
+  equivocada: se marca ``invalid_check_digit`` y no se autoriza.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import get_settings
+from src.domain.repositories.contributor_repository import ContributorRepository
+from src.domain.repositories.fiscal_repository import FiscalRepository
+from src.infrastructure.postgres.contributor_postgres_repository import (
+    PostgresContributorRepository,
+)
+from src.infrastructure.postgres.fiscal_postgres_repository import PostgresFiscalRepository
+from src.models.contributor import Contributor
+
+from .identifiers import (
+    IdentifierCandidate,
+    IdentifierKind,
+    best_candidate,
+    extract_candidates,
+    is_valid_rif_check_digit,
+    normalize_cedula,
+    normalize_rif,
+    rif_lookup_variants,
+)
+from .ocr import OcrEngine, OcrEngineUnavailable, OcrReading, build_ocr_engine
+from .preprocessing import ImageDecodeError, prepare_for_ocr
+
+
+class ScanSource(str, Enum):
+    """De dónde salió el identificador."""
+
+    CODE_2D = "code2d"
+    OCR = "ocr"
+    MANUAL = "manual"
+
+
+class ScanOutcome(str, Enum):
+    """Motivo de la decisión de acceso."""
+
+    REGISTERED_CONTRIBUTOR = "registered_contributor"
+    UNREGISTERED_IDENTIFIER = "unregistered_identifier"
+    FISCAL_OFFICER = "fiscal_officer"
+    INVALID_IDENTIFIER = "invalid_identifier"
+    INVALID_CHECK_DIGIT = "invalid_check_digit"
+    NOT_FOUND = "not_found"
+    LOW_CONFIDENCE = "low_confidence"
+    OCR_UNAVAILABLE = "ocr_unavailable"
+    IMAGE_UNREADABLE = "image_unreadable"
+
+
+@dataclass
+class ScanContributor:
+    """Datos públicos del contribuyente que casó con el identificador."""
+
+    id: int
+    cedula: str | None = None
+    rif: str | None = None
+    name: str | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "cedula": self.cedula,
+            "rif": self.rif,
+            "name": self.name,
+        }
+
+
+@dataclass
+class ScanDecision:
+    """Decisión de acceso para un identificador escaneado."""
+
+    allow: bool
+    outcome: ScanOutcome
+    identifier: str | None = None
+    identifier_kind: IdentifierKind = IdentifierKind.UNKNOWN
+    source: ScanSource = ScanSource.MANUAL
+    confidence: float | None = None
+    contributor: ScanContributor | None = None
+    fiscal_officer: bool = False
+    readings: list[OcrReading] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "allow": self.allow,
+            "outcome": self.outcome.value,
+            "identifier": self.identifier,
+            "identifier_kind": self.identifier_kind.value,
+            "source": self.source.value,
+            "confidence": self.confidence,
+            "contributor": self.contributor.as_dict() if self.contributor else None,
+            "fiscal_officer": self.fiscal_officer,
+            "readings": [reading.as_dict() for reading in self.readings],
+        }
+
+
+class ScanService:
+    """Fachada del módulo de escaneo."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        engine: OcrEngine | None = None,
+        *,
+        contributor_repo: ContributorRepository | None = None,
+        fiscal_repo: FiscalRepository | None = None,
+    ) -> None:
+        self.db = db
+        self.contributor_repo = contributor_repo or PostgresContributorRepository(db)
+        self.fiscal_repo = fiscal_repo or PostgresFiscalRepository(db)
+        self._engine = engine
+        self._engine_resolved = engine is not None
+
+    # -- motor de OCR ------------------------------------------------------------
+
+    @property
+    def engine(self) -> OcrEngine | None:
+        if not self._engine_resolved:
+            self._engine = build_ocr_engine()
+            self._engine_resolved = True
+        return self._engine
+
+    def capabilities(self) -> dict[str, object]:
+        """Estado del módulo para que la interfaz sepa qué puede ofrecer."""
+        enabled = get_settings().SCAN_ENABLED
+        engine = self.engine if enabled else None
+        return {
+            "enabled": enabled,
+            "ocr_available": engine is not None,
+            "ocr_engine": engine.name if engine else None,
+            "code2d_client_side": enabled,
+            "max_upload_bytes": self._max_upload_bytes(),
+        }
+
+    @staticmethod
+    def _max_upload_bytes() -> int:
+        return get_settings().SCAN_MAX_UPLOAD_BYTES
+
+    # -- resolución --------------------------------------------------------------
+
+    async def resolve_identifier(
+        self,
+        *,
+        identifier: str,
+        source: ScanSource = ScanSource.MANUAL,
+        confidence: float | None = None,
+        preferred_kind: IdentifierKind | None = None,
+    ) -> ScanDecision:
+        """Cruza un identificador ya conocido contra la base de datos."""
+        candidates = extract_candidates(identifier, origin=source.value)
+        if not candidates:
+            normalized_cedula = normalize_cedula(identifier)
+            if normalized_cedula:
+                candidates = [
+                    IdentifierCandidate(
+                        value=normalized_cedula,
+                        kind=IdentifierKind.CEDULA,
+                        origin=source.value,
+                    )
+                ]
+            else:
+                return ScanDecision(
+                    allow=False,
+                    outcome=ScanOutcome.INVALID_IDENTIFIER,
+                    source=source,
+                    confidence=confidence,
+                )
+
+        candidate = self._pick_candidate(candidates, preferred_kind)
+        if candidate is None:
+            return ScanDecision(
+                allow=False,
+                outcome=ScanOutcome.INVALID_IDENTIFIER,
+                source=source,
+                confidence=confidence,
+            )
+
+        return await self._decide(
+            value=candidate.value,
+            kind=candidate.kind,
+            source=source,
+            confidence=confidence,
+        )
+
+    @staticmethod
+    def _pick_candidate(
+        candidates: list[IdentifierCandidate],
+        preferred_kind: IdentifierKind | None,
+    ) -> IdentifierCandidate | None:
+        """
+        Elige el candidato a resolver.
+
+        Si el operador (o el cliente) declaró el tipo de documento, se respeta:
+        un RIF declarado gana sobre una cédula suelta, y al revés.
+        """
+        if not candidates:
+            return None
+        if preferred_kind is not None:
+            for candidate in candidates:
+                if candidate.kind is preferred_kind:
+                    return candidate
+        return best_candidate(candidates)
+
+    async def _decide(
+        self,
+        *,
+        value: str,
+        kind: IdentifierKind,
+        source: ScanSource,
+        confidence: float | None,
+    ) -> ScanDecision:
+        contributor = await self._find_contributor(value, kind)
+        fiscal_officer = await self._is_fiscal_officer(value, kind)
+        check_digit_ok = is_valid_rif_check_digit(value) if kind is IdentifierKind.RIF else True
+
+        if contributor is not None and contributor.id is not None:
+            outcome = (
+                ScanOutcome.FISCAL_OFFICER if fiscal_officer else ScanOutcome.REGISTERED_CONTRIBUTOR
+            )
+            return ScanDecision(
+                allow=True,
+                outcome=outcome,
+                identifier=value,
+                identifier_kind=kind,
+                source=source,
+                confidence=confidence,
+                contributor=ScanContributor(
+                    id=contributor.id,
+                    cedula=contributor.cedula,
+                    rif=contributor.rif,
+                    name=contributor.name,
+                ),
+                fiscal_officer=fiscal_officer,
+            )
+
+        # No hay ficha registrada para este identificador.
+        if source is ScanSource.OCR:
+            # Una lectura optica sin coincidencia es probablemente una lectura
+            # mal hecha: se niega el acceso y el operador reintenta o escribe
+            # la cedula a mano (el flujo que ya existe en /gate).
+            outcome = (
+                ScanOutcome.INVALID_CHECK_DIGIT
+                if not check_digit_ok
+                else ScanOutcome.UNREGISTERED_IDENTIFIER
+            )
+            return ScanDecision(
+                allow=False,
+                outcome=outcome,
+                identifier=value,
+                identifier_kind=kind,
+                source=source,
+                confidence=confidence,
+                fiscal_officer=fiscal_officer,
+            )
+
+        # Codigo 2D o captura manual: el identificador es exacto. Si el
+        # contribuyente todavia no tiene ficha, la garita la crea al registrar
+        # el ingreso (igual que hace POST /visits/ con la cedula).
+        return ScanDecision(
+            allow=True,
+            outcome=ScanOutcome.UNREGISTERED_IDENTIFIER,
+            identifier=value,
+            identifier_kind=kind,
+            source=source,
+            confidence=confidence,
+            fiscal_officer=fiscal_officer,
+        )
+
+    async def _find_contributor(self, value: str, kind: IdentifierKind) -> Contributor | None:
+        if kind is IdentifierKind.CEDULA:
+            return await self.contributor_repo.get_by_cedula(value)
+
+        canonical = normalize_rif(value)
+        if not canonical:
+            return None
+
+        # El RIF puede estar guardado con o sin guiones: se prueban las variantes.
+        variants = rif_lookup_variants(canonical)
+        if not variants:
+            return None
+        for variant in variants:
+            contributor = await self.contributor_repo.get_by_rif(variant)
+            if contributor is not None:
+                return contributor
+        return None
+
+    async def _is_fiscal_officer(self, value: str, kind: IdentifierKind) -> bool:
+        """¿La cédula leída pertenece a un funcionario de la SENIAT?"""
+        if kind is not IdentifierKind.CEDULA:
+            return False
+        return await self.fiscal_repo.get_by_person_id(int(value)) is not None
+
+    # -- lectura de imagen --------------------------------------------------------
+
+    async def read_image(
+        self,
+        *,
+        image_bytes: bytes,
+        source: ScanSource = ScanSource.OCR,
+    ) -> ScanDecision:
+        """Limpia, lee y resuelve la imagen en un solo ciclo."""
+        engine = self.engine
+        if engine is None:
+            return ScanDecision(
+                allow=False,
+                outcome=ScanOutcome.OCR_UNAVAILABLE,
+                source=source,
+            )
+
+        try:
+            _, variants = prepare_for_ocr(image_bytes)
+        except ImageDecodeError:
+            return ScanDecision(
+                allow=False,
+                outcome=ScanOutcome.IMAGE_UNREADABLE,
+                source=source,
+            )
+
+        settings = get_settings()
+        psm_modes = tuple(
+            int(part) for part in settings.SCAN_OCR_PSM.split(",") if part.strip().isdigit()
+        ) or (6, 11)
+        min_confidence = settings.SCAN_MIN_CONFIDENCE
+
+        readings: list[OcrReading] = []
+        allowed: ScanDecision | None = None
+        denied: ScanDecision | None = None
+        low_confidence_identifier: str | None = None
+
+        try:
+            for variant in variants:
+                variant_readings = engine.read(
+                    variant,
+                    whitelist=settings.SCAN_OCR_WHITELIST,
+                    lang=settings.SCAN_OCR_LANG,
+                    psm_modes=psm_modes,
+                )
+                readings.extend(variant_readings)
+
+                for reading in variant_readings:
+                    candidate = best_candidate(
+                        extract_candidates(reading.text, origin=source.value)
+                    )
+                    if candidate is None:
+                        continue
+
+                    if reading.confidence < min_confidence:
+                        # Habia un identificador pero la lectura no era confiable.
+                        if low_confidence_identifier is None:
+                            low_confidence_identifier = candidate.value
+                        continue
+
+                    decision = await self._decide(
+                        value=candidate.value,
+                        kind=candidate.kind,
+                        source=source,
+                        confidence=reading.confidence,
+                    )
+                    if decision.allow:
+                        if allowed is None or (decision.confidence or 0) > (
+                            allowed.confidence or 0
+                        ):
+                            allowed = decision
+                    elif denied is None or (decision.confidence or 0) > (denied.confidence or 0):
+                        denied = decision
+
+                if allowed is not None:
+                    # Ya hay un identificador que resuelve contra la base:
+                    # no hace falta seguir leyendo el resto de variantes.
+                    break
+        except OcrEngineUnavailable:
+            return ScanDecision(
+                allow=False,
+                outcome=ScanOutcome.OCR_UNAVAILABLE,
+                source=source,
+            )
+
+        readings.sort(key=lambda reading: reading.confidence, reverse=True)
+
+        if allowed is not None:
+            allowed.readings = readings
+            return allowed
+
+        if denied is not None:
+            denied.readings = readings
+            return denied
+
+        if low_confidence_identifier is not None:
+            # Habia un identificador, pero la confianza no daba para usarlo.
+            return ScanDecision(
+                allow=False,
+                outcome=ScanOutcome.LOW_CONFIDENCE,
+                identifier=low_confidence_identifier,
+                source=source,
+                confidence=readings[0].confidence if readings else None,
+                readings=readings,
+            )
+
+        if not readings:
+            # El motor no devolvio ninguna lectura.
+            return ScanDecision(
+                allow=False,
+                outcome=ScanOutcome.NOT_FOUND,
+                source=source,
+                readings=[],
+            )
+
+        # Hubo texto, pero ninguno era un identificador fiscal.
+        top = readings[0]
+        return ScanDecision(
+            allow=False,
+            outcome=ScanOutcome.INVALID_IDENTIFIER,
+            source=source,
+            confidence=top.confidence,
+            readings=readings,
+        )
