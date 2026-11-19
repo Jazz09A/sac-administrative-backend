@@ -5,7 +5,7 @@ Auth: login MVP (usuario/contraseña en variables de entorno).
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +28,16 @@ from src.crud.users import (
 
 router = APIRouter()
 settings = get_settings()
+
+# Claves que nunca deben viajar en la query string de /auth/login: terminarían
+# en el historial del navegador y en los access logs del proxy/servidor.
+SENSITIVE_QUERY_KEYS = (
+    "username",
+    "password",
+    "person_id",
+    "access_token",
+    "refresh_token",
+)
 
 
 class LoginRequest(BaseModel):
@@ -57,8 +67,21 @@ class MeResponse(BaseModel):
 @router.post("/login", response_model=TokenResponse)
 async def login(
     body: LoginRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
+    # Respuesta de autenticación: nunca cachear.
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+
+    # Rechazar credenciales recibidas por URL (defensa en profundidad).
+    if any(key in request.query_params for key in SENSITIVE_QUERY_KEYS):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Las credenciales deben enviarse en el cuerpo de la petición, nunca en la URL.",
+        )
+
     person_id = body.person_id.strip().upper()
     user = await get_user_by_person_id(db, person_id)
     if user is None and person_id.isdigit():

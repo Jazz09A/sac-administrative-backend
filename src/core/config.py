@@ -7,6 +7,19 @@ from functools import lru_cache
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Claves que aparecen en documentación, seeds o ejemplos. Si alguna llega a un
+# despliegue real, el arranque falla en vez de aceptar credenciales públicas.
+DEFAULT_INSECURE_AUTH_PASSWORDS = frozenset(
+    {
+        "demosac123!",
+        "cambiar-en-produccion",
+        "changeme",
+        "admin",
+        "password",
+        "12345678",
+    }
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -112,6 +125,21 @@ class Settings(BaseSettings):
                 raise ValueError("BUCKET_NAME_SUPABASE es obligatorio para STORAGE_PROVIDER=supabase")
 
         return self
+
+    @model_validator(mode="after")
+    def validate_auth_password(self) -> "Settings":
+        """Fail-closed: no permitir claves demo en entornos reales."""
+        if self.is_local:
+            return self
+
+        normalized = self.AUTH_PASSWORD.strip().lower()
+        if normalized in DEFAULT_INSECURE_AUTH_PASSWORDS:
+            raise ValueError(
+                "AUTH_PASSWORD usa un valor por defecto conocido (demo/ejemplo). "
+                "Cámbialo antes de desplegar en un entorno real."
+            )
+        return self
+
 
 @lru_cache
 def get_settings() -> Settings:
