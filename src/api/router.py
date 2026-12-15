@@ -8,6 +8,7 @@ from .v1.dashboard import router as dashboard_router
 from .v1.files import router as files_router
 from .v1.fiscals import router as fiscals_router
 from .v1.scanning import router as scanning_router
+from .v1.turns import router as turns_router
 from .v1.users import router as users_router
 from .v1.visits import router as visits_router
 from .v1.ws import router as ws_router
@@ -21,6 +22,7 @@ api_router.include_router(contributors_router, prefix="/contributors", tags=["co
 api_router.include_router(fiscals_router, prefix="/fiscals", tags=["fiscals"])
 api_router.include_router(scanning_router, prefix="/scanning", tags=["scanning"])
 api_router.include_router(visits_router, prefix="/visits", tags=["visits"])
+api_router.include_router(turns_router, prefix="/turns", tags=["turns"])
 api_router.include_router(files_router, prefix="/files", tags=["files"])
 api_router.include_router(dashboard_router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(ws_router, prefix="/ws", tags=["ws"])

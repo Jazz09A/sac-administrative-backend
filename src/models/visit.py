@@ -37,16 +37,23 @@ def visit_duration_metrics(
     called_at: datetime | None,
     closed_at: datetime | None,
     exit_at: datetime | None,
+    queue_entered_at: datetime | None = None,
 ) -> dict[str, int | None]:
-    """Duraciones calculadas; None si falta el timestamp de cierre del tramo."""
+    """Duraciones calculadas; None si falta el timestamp de cierre del tramo.
+
+    `queue_entered_at` es la llegada al área actual (pasaje). Si viene, la
+    espera se mide contra esa marca y no contra el ingreso al edificio: es lo
+    que corrige el cronómetro después de una derivación.
+    """
     entry_utc = datetime.combine(entry_date, entry_time, tzinfo=VENEZUELA_TZ).astimezone(
         UTC
     )
+    queue_entry = _as_utc(queue_entered_at) or entry_utc
     called = _as_utc(called_at)
     closed = _as_utc(closed_at)
     exited = _as_utc(exit_at)
     return {
-        "wait_seconds": int((called - entry_utc).total_seconds()) if called is not None else None,
+        "wait_seconds": int((called - queue_entry).total_seconds()) if called is not None else None,
         "attention_seconds": (
             int((closed - called).total_seconds())
             if called is not None and closed is not None
@@ -220,6 +227,22 @@ class VisitClose(SQLModel):
         return value
 
 
+class VisitDerive(SQLModel):
+    """Derivación unilateral de una visita en atención a otra área."""
+
+    to_department: str = PydanticField(..., min_length=1, max_length=255)
+    reason: str = PydanticField(..., min_length=10, max_length=1000)
+    expected_status: Optional[str] = None
+
+    @field_validator("to_department", "reason")
+    @classmethod
+    def strip_required(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("campo obligatorio")
+        return stripped
+
+
 class VisitDayMetrics(SQLModel):
     target_date: date
     waiting: int
@@ -243,7 +266,6 @@ class VisitUpdate(SQLModel):
     reason: Optional[str] = PydanticField(default=None, max_length=500)
     observations: Optional[str] = Field(default=None, max_length=1000)
     received_by: Optional[str] = Field(default=None, max_length=255)
-    department: Optional[str] = Field(default=None, max_length=255)
     file_number: Optional[str] = Field(default=None, max_length=100)
     entry_date: Optional[date] = None
     entry_time: Optional[time] = None
@@ -261,6 +283,7 @@ class VisitPublic(VisitBase):
     status: VisitStatus = Field(default=VisitStatus.ESPERA)
     created_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
+    queue_entered_at: Optional[datetime] = None
     wait_seconds: Optional[int] = None
     attention_seconds: Optional[int] = None
     stay_seconds: Optional[int] = None
@@ -273,6 +296,7 @@ class VisitPublic(VisitBase):
             called_at=self.called_at,
             closed_at=self.closed_at,
             exit_at=self.exit_at,
+            queue_entered_at=self.queue_entered_at,
         )
         self.wait_seconds = metrics["wait_seconds"]
         self.attention_seconds = metrics["attention_seconds"]

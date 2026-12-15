@@ -233,6 +233,84 @@ Admin. Soft delete. 204. Evento `visit.deleted` con `{ "id": "..." }`.
 
 ---
 
+## Turnos (admin configura; operador llama; pantalla pública)
+
+Sistema de turnos opt-in por área: el admin activa el módulo por
+coordinación/división y define **puestos** con funcionario fijo. El
+funcionario pulsa "Siguiente" (cierra su atención actual y llama al próximo
+de la cola FIFO de su área) y una TV pública muestra ticket + nombre
+abreviado + puesto.
+
+### GET `/api/v1/turns/config` (admin)
+
+Lista `{area_id, enabled}` de todas las áreas con configuración de turnos.
+
+### GET `/api/v1/turns/areas/{area_id}/config` (operador) — `{area_id, enabled}`
+
+### PUT `/api/v1/turns/areas/{area_id}/config` (admin)
+
+Body `{enabled: bool}`. Crea la config si no existe.
+
+### GET `/api/v1/turns/areas/{area_id}/stations` (operador)
+
+Puestos del área: `{id, area_id, name, officer_user_id, officer_name, show_officer_name, active}`.
+
+### POST `/api/v1/turns/areas/{area_id}/stations` (admin)
+
+Body `{name, officer_user_id?, show_officer_name?}`. Si `officer_user_id` se
+indica, el funcionario queda **adscrito al área** en `user_areas` (la cola
+usa la adscripción). `officer_user_id` es único por puesto activo: reasignar
+un funcionario quita su puesto anterior.
+
+### PATCH `/api/v1/turns/stations/{station_id}` (admin)
+
+Body `{name?, officer_user_id?, show_officer_name?, active?}` (nullables =
+sin cambio, excepto `officer_user_id` que se puede vaciar explícitamente).
+
+### DELETE `/api/v1/turns/stations/{station_id}` (admin)
+
+Desactiva el puesto (`active=false`); devuelve el puesto resultante.
+
+### GET `/api/v1/turns/me` (operador)
+
+`{enabled, area_id, area_name, station: {id, name, show_officer_name} | null,
+current: {visit_id, ticket_no, called_at} | null, waiting_count}`.
+`enabled=false` si el área adscrita del funcionario no tiene turnos activos.
+
+### POST `/api/v1/turns/next` (operador con puesto)
+
+Botón "Siguiente". Body opcional `{close_status?: "atendido"|"incompleto"|"remitido"}`.
+
+Cierra la visita `en_atencion` del funcionario (si existe) y llama a la
+primera `espera` de la cola de su área. Respuesta:
+`{closed_visit_id, closed_status, called: TurnCallDisplay | null, waiting_count}`.
+
+Errores: `409` si el funcionario no tiene puesto activo; `409` con código
+`intake_required` si a la visita actual le falta nombre o motivo — el detail
+lleva `{visit_id, ticket_no, missing_name, missing_reason, contributor_name}`
+para que la UI pida solo lo que falta y reintente; `409` si hay llamado
+concurrente.
+
+### POST `/api/v1/turns/recall` (operador con puesto)
+
+Re-anuncia el turno `en_atencion` del puesto sin avanzar la cola. Devuelve
+`TurnCallDisplay` con `is_recall=true`. `409` si no hay visita en atención.
+
+`TurnCallDisplay`: `{visit_id, ticket_no, label, station_id, station_name,
+officer_name | null, called_at, is_recall}`. `label` es el **nombre abreviado**
+("Juan P.") o el ticket si el contribuyente no tiene nombre; `officer_name`
+solo se rellena si `show_officer_name` del puesto está activo.
+
+### GET `/api/v1/turns/display/{area_id}` (**público**, sin JWT)
+
+Snapshot para la TV: `{area_id, area_name, current_calls: TurnCallDisplay[],
+recent: TurnCallDisplay[], waiting: [{visit_id, ticket_no, label}],
+waiting_count, generated_at}`. `404` si el área no existe, está inactiva o
+no tiene turnos activos. Solo expone ticket, nombre abreviado y puesto —
+**nunca** cédula, RIF ni motivo.
+
+---
+
 ## Biometrics (operador)
 
 Imagen base64 (data URL o raw). Magic bytes JPEG/PNG/WEBP. Máx. 10 MB. `landmarks` 400–478 puntos.
@@ -270,8 +348,9 @@ Qué puede hacer el servidor. La interfaz lo consulta al abrir la estación
 para no ofrecer lecturas que el host no puede hacer.
 
 Respuesta: `enabled` (feature flag `SCAN_ENABLED`), `ocr_available` (bool),
-`ocr_engine` (`tesseract` | `builtin` | null), `code2d_client_side`,
-`max_upload_bytes`.
+`ocr_engine` (`rapidocr` | `tesseract` | `builtin` | null), `code2d_client_side`,
+`max_upload_bytes`, `max_frames` (tope de fotogramas por lectura,
+`SCAN_MAX_FRAMES`, por defecto 3).
 
 Esta ruta **siempre** responde 200, aunque el módulo esté apagado: es la que
 la consola consulta para saber si mostrar la estación.
@@ -297,6 +376,7 @@ Respuesta (`ScanDecision`):
 | `contributor` | `{ id, cedula, rif, name }` o `null` |
 | `fiscal_officer` | La cédula pertenece a un funcionario de la SENIAT |
 | `readings` | Lecturas crudas del motor de OCR |
+| `id_card` | Extracción del anverso de la cédula (solo OCR; `null` si no aplica) |
 
 Outcomes: `registered_contributor`, `unregistered_identifier`, `fiscal_officer`,
 `invalid_identifier`, `invalid_check_digit`, `not_found`, `low_confidence`,
@@ -317,19 +397,41 @@ Política de acceso:
 
 ### POST `/api/v1/scanning/ocr`
 
-multipart/form-data: `image` (JPEG/PNG/WEBP, sniff por magic bytes).
+multipart/form-data: `images` (1 a `SCAN_MAX_FRAMES` archivos JPEG/PNG/WEBP,
+sniff por magic bytes) **o** el campo legado `image` (un solo archivo). Ambos
+pueden combinarse; al menos uno es obligatorio.
 
 **403** si `SCAN_ENABLED=false` (módulo apagado).
 
-El servidor limpia la imagen (escala de grises + umbral de contraste extremo),
+El servidor limpia la imagen (escala de grises + umbral de contraste extremo;
+para la cédula, preproceso de tarjeta completa con corrección EXIF y CLAHE),
 la lee con el motor de OCR restringido a la lista blanca de caracteres fiscales
 y cruza el resultado contra la base de datos **en el mismo ciclo**.
 
-Respuesta: la misma `ScanDecision` que `/resolve`, con `source: "ocr"` y
-`readings` poblado.
+Con varios fotogramas (modo cédula del cliente) corre un consenso entre frames:
+el mismo número normalizado en ≥2 fotogramas sube la confianza efectiva. Si el
+pipeline de tarjeta no encuentra candidatos, se reusa el pipeline de franja
+(certificados RIF), así que el endpoint sirve a ambos modos.
 
-Errores: `413` si la imagen supera `SCAN_MAX_UPLOAD_BYTES`; `422` si el
-formato no es JPG/PNG/WEBP.
+Respuesta: la misma `ScanDecision` que `/resolve`, con `source: "ocr"`,
+`readings` poblado y, cuando el documento era una cédula, `id_card`:
+
+|| Campo de `id_card` | Descripción |
+||---|---|
+|| `normalized` | `V12345678` (letra V/E + dígitos, sin separadores) |
+|| `formatted` | `V-12.345.678` (para mostrar) |
+|| `nationality` | `V` \| `E` \| `null` si el OCR no leyó la letra |
+|| `digits` | Solo los dígitos (5-9; `identifier` sigue trayéndolos sueltos) |
+|| `warnings` | `["unusual_length"]` fuera del rango típico 6-8 |
+|| `candidates` | Candidatos rankeados `{nationality, digits, normalized, formatted, score, engine, warnings}` |
+|| `frames_processed` | Fotogramas que decodificaron |
+|| `frames_agreed` | Fotogramas que produjeron el mismo `normalized` |
+
+La cédula no tiene dígito verificador público: la validación es formato,
+longitud y confirmación del operador en la consola.
+
+Errores: `413` si alguna imagen supera `SCAN_MAX_UPLOAD_BYTES` o hay más de
+`SCAN_MAX_FRAMES` fotogramas; `422` si el formato no es JPG/PNG/WEBP.
 
 ---
 
@@ -360,6 +462,21 @@ Mismo formato de mensaje: `{ "type": "<evento>", "occurred_at": "<ISO UTC>", "pa
 Eventos de flujo nuevo: `visit.created`, `visit.called`, `visit.closed`, `visit.exited`, `visit.updated`, `visit.transitioned` (meta: `from_status`, `to_status`, `department`, `actor_person_id`, `actor_name`, `is_reversal`). También se publican `visit.attended` (legado `/attend`) y `visit.deleted`.
 
 El cliente (`use-visit-live`) hace debounce de 250 ms por refresco y cae a sondeo cada 9 s si el socket no está vivo.
+
+### WS `/api/v1/ws/turns/{area_id}` (**público**, sin JWT)
+
+Canal de solo lectura para la pantalla de turnos del área: la TV no tiene
+sesión y el JWT de operador vence a los 30 minutos, por eso este canal no
+pide token. Solo transporta payloads sanitizados (ticket, nombre abreviado,
+puesto, funcionario) — nunca cédula, RIF ni motivo.
+
+Al conectar envía `{"type": "turn.snapshot", "payload": TurnDisplayPublic}`;
+después, `{"type": "turn.called", "payload": TurnCallDisplay}` al llamar o
+re-anunciar, y `{"type": "turn.refresh"}` (sin payload: se publica por
+*nombre* de área porque los eventos de visitas solo conocen `department`)
+cada vez que cambia la cola — la pantalla refetchea `GET /turns/display/{area_id}`.
+Códigos de cierre: **4404** si el área no tiene turnos activos,
+**4429** si hay demasiadas pantallas conectadas.
 
 ### POST `/api/v1/ws/visits/test-notification`
 

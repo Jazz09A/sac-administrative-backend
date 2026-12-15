@@ -18,6 +18,27 @@ from src.models.visit import (
     VisitStatus,
     format_ticket_no,
 )
+from src.models.visit_passage import VisitPassage
+
+
+def _queue_entered_order():
+    """Orden FIFO por llegada al área actual, no por alta de la visita.
+
+    Una derivación abre un tramo nuevo; la persona vuelve al final de la cola
+    del área destino. `coalesce` mantiene las visitas históricas sin tramo.
+    """
+    return func.coalesce(
+        select(VisitPassage.entered_at)
+        .where(
+            VisitPassage.visit_id == Visit.id,
+            VisitPassage.ended_at.is_(None),
+        )
+        .order_by(VisitPassage.sequence.desc())
+        .limit(1)
+        .correlate(Visit)
+        .scalar_subquery(),
+        Visit.created_at,
+    )
 
 
 class PostgresVisitRepository(VisitRepository):
@@ -247,7 +268,7 @@ class PostgresVisitRepository(VisitRepository):
             statement = statement.where(
                 func.lower(Visit.department) == func.lower(department)
             )
-        statement = statement.order_by(Visit.created_at.asc())
+        statement = statement.order_by(_queue_entered_order().asc(), Visit.created_at.asc())
         result = await self.session.execute(statement)
         return list(result.scalars().all())
 
@@ -269,7 +290,7 @@ class PostgresVisitRepository(VisitRepository):
             statement = statement.where(
                 func.lower(Visit.department) == func.lower(department)
             )
-        statement = statement.order_by(Visit.created_at.asc())
+        statement = statement.order_by(_queue_entered_order().asc(), Visit.created_at.asc())
         result = await self.session.execute(statement)
         return list(result.scalars().all())
 

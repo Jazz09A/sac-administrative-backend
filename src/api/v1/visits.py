@@ -2,6 +2,7 @@
 API Visits: ingreso/salida MVP.
 Última mod: 2026-04-17 09:03 | Changes: POST/PATCH con filtros.
 """
+import inspect
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated
 from uuid import UUID
@@ -16,12 +17,18 @@ from sqlmodel import select
 from src.core.config import Settings, get_settings
 from src.core.database import get_db
 from src.core.security import CurrentUser, get_current_user, require_admin, require_operator
-from src.crud.areas import get_user_area_by_person_id
+from src.crud.areas import get_area_by_name, get_user_area_by_person_id
 from src.infrastructure.postgres.contributor_postgres_repository import (
     PostgresContributorRepository,
 )
 from src.infrastructure.postgres.fiscal_postgres_repository import PostgresFiscalRepository
 from src.infrastructure.postgres.photo_postgres_repository import PostgresPhotoRepository
+from src.infrastructure.postgres.visit_handoff_postgres_repository import (
+    PostgresVisitHandoffRepository,
+)
+from src.infrastructure.postgres.visit_passage_postgres_repository import (
+    PostgresVisitPassageRepository,
+)
 from src.infrastructure.postgres.visit_postgres_repository import PostgresVisitRepository
 from src.infrastructure.storage.storage_factory import create_file_storage_repository
 from src.models.contributor import Contributor
@@ -34,6 +41,7 @@ from src.models.visit import (
     VisitClose,
     VisitCreate,
     VisitDayMetrics,
+    VisitDerive,
     VisitHistoryItem,
     VisitHistoryReportResponse,
     VisitIntake,
@@ -46,6 +54,7 @@ from src.models.visit import (
 from src.models.visit_audit import (
     ActiveAttentionResponse,
     AreaReportResponse,
+    DerivationReportResponse,
     OfficerReportResponse,
     ReversalReportResponse,
     VisitActionIn,
@@ -53,11 +62,13 @@ from src.models.visit_audit import (
     VisitAuditPublic,
     VisitTransitionIn,
 )
+from src.realtime.turn_ws_manager import turn_ws_manager
 from src.realtime.visit_ws_manager import visit_ws_manager
 from src.services.photo_service import PhotoService
 from src.services.visit_service import (
     ContributorRifConflict,
     VisitFlowError,
+    VisitPermissionError,
     VisitService,
     VisitStatusConflict,
     resolve_queue_department,
@@ -130,6 +141,8 @@ def _visit_service(
         fiscal_repo=PostgresFiscalRepository(db),
         visit_repo=PostgresVisitRepository(db),
         audit_repo=PostgresVisitAuditRepository(db) if with_audit else None,
+        passage_repo=PostgresVisitPassageRepository(db),
+        handoff_repo=PostgresVisitHandoffRepository(db),
     )
 
 
@@ -147,6 +160,14 @@ async def _resolve_actor(
     if user is None:
         return current_user.person_id, None
     return current_user.person_id, user.full_name
+
+
+async def _safe_commit(db: AsyncSession) -> None:
+    commit = getattr(db, "commit", None)
+    if callable(commit):
+        res = commit()
+        if inspect.isawaitable(res):
+            await res
 
 
 async def _build_visit_with_photos(
@@ -290,11 +311,7 @@ async def register_ingreso(
         entry_time=entry_time,
     )
 
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     storage_repo = create_file_storage_repository(settings)
     photo_service = PhotoService(
         photo_repo=PostgresPhotoRepository(db),
@@ -349,7 +366,9 @@ async def register_ingreso(
             "photos": [photo_public],
         },
     )
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.created", response)
+    await turn_ws_manager.publish_refresh(response.department)
     return response
 
 @router.get("/", response_model=list[VisitPublic | VisitWithPhotosPublic])
@@ -377,11 +396,7 @@ async def list_visits(
         today=_venezuela_today(),
     )
 
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     visits = await service.list(
         contributor_id=contributor_id,
         cedula=cedula,
@@ -432,11 +447,7 @@ async def list_visit_history(
         fecha_desde = today_ve
         fecha_hasta = today_ve
 
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     rows = await service.history(
         rif=rif,
         contributor_name=contribuyente,
@@ -473,19 +484,27 @@ async def list_visit_queue(
     **ignora cualquier `department` del cliente**: nadie puede abrir la
     cola de un área ajena.
     """
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     area = await get_user_area_by_person_id(db, current_user.person_id)
     effective_department = resolve_queue_department(
         user_area_name=area.name if area is not None else None,
         requested=department,
     )
     visits = await service.list_queue(department=effective_department)
+    passages = (
+        await service.passage_repo.list_open_by_visit_ids([visit.id for visit in visits])
+        if service.passage_repo is not None and visits
+        else []
+    )
+    entered_by_visit = {passage.visit_id: passage.entered_at for passage in passages}
     return [
-        VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+        VisitPublic.model_validate(
+            visit,
+            update={
+                **_visit_names_update(visit),
+                "queue_entered_at": entered_by_visit.get(visit.id),
+            },
+        )
         for visit in visits
     ]
 
@@ -513,8 +532,22 @@ async def list_visit_board(
     visits = await service.list_board(
         department=effective_department, entry_date=entry_date
     )
+    passages = (
+        await service.passage_repo.list_latest_by_visit_ids(
+            [visit.id for visit in visits]
+        )
+        if service.passage_repo is not None and visits
+        else []
+    )
+    entered_by_visit = {passage.visit_id: passage.entered_at for passage in passages}
     return [
-        VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+        VisitPublic.model_validate(
+            visit,
+            update={
+                **_visit_names_update(visit),
+                "queue_entered_at": entered_by_visit.get(visit.id),
+            },
+        )
         for visit in visits
     ]
 
@@ -526,11 +559,7 @@ async def visit_day_metrics(
 ) -> VisitDayMetrics:
     if target_date is None:
         target_date = _venezuela_today()
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     return await service.day_metrics(target_date)
 
 
@@ -632,6 +661,41 @@ async def reversals_report(
     )
 
 
+@router.get("/reports/derivations", response_model=DerivationReportResponse)
+async def derivations_report(
+    db: DbSession,
+    current_user: CurrentUser = Depends(get_current_user),
+    fecha_desde: date | None = None,
+    fecha_hasta: date | None = None,
+    departamento: str | None = None,
+) -> DerivationReportResponse:
+    """Derivaciones del rango: origen, destino, motivo y funcionario."""
+    if fecha_desde is None and fecha_hasta is None:
+        today_ve = _venezuela_today()
+        fecha_desde = today_ve
+        fecha_hasta = today_ve
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    effective_department = resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=departamento,
+    )
+    service = _visit_service(db, with_audit=True)
+    try:
+        items = await service.list_derivations(
+            date_from=fecha_desde,
+            date_to=fecha_hasta,
+            department=effective_department,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    return DerivationReportResponse(
+        date_from=fecha_desde,
+        date_to=fecha_hasta,
+        total=len(items),
+        items=items,
+    )
+
+
 @router.get("/live/active", response_model=ActiveAttentionResponse)
 async def live_active_attention(
     db: DbSession,
@@ -664,11 +728,7 @@ async def get_visit_detail(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> VisitPublic | VisitWithPhotosPublic:
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     visit = await service.get(visit_id)
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
@@ -690,11 +750,7 @@ async def mark_visit_attended(
     visit_id: UUID, db: AsyncSession = Depends(get_db)
 ) -> VisitPublic:
     """Marca la visita como atendida (solo si esta en espera)."""
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     visit = await service.mark_as_attended(visit_id)
     if not visit:
         raise HTTPException(status_code=400, detail="No se puede marcar como atendido. La visita debe estar en espera.")
@@ -702,7 +758,9 @@ async def mark_visit_attended(
         visit,
         update=_visit_names_update(visit),
     )
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.attended", response)
+    await turn_ws_manager.publish_refresh(response.department)
     return response
 
 
@@ -721,24 +779,100 @@ async def call_visit(
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
     response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.called", response)
     await visit_ws_manager.publish("visit.transitioned", {
         "visit_id": str(visit_id),
         "from_status": "espera",
-        "to_status": visit.status.value,
+        "to_status": visit.status.value if isinstance(visit.status, VisitStatus) else str(visit.status),
         "department": visit.department,
         "actor_person_id": person_id,
     })
+    await turn_ws_manager.publish_refresh(visit.department)
+    return response
+
+
+@router.patch("/{visit_id}/derive", response_model=VisitPublic)
+@router.post("/{visit_id}/derive", response_model=VisitPublic)
+async def derive_visit(
+    visit_id: UUID,
+    body: VisitDerive,
+    db: DbSession,
+    current_user: CurrentUser = Depends(require_operator),
+) -> VisitPublic:
+    """Deriva una visita en atención a otra área.
+
+    Unilateral: solo quien hizo la última llamada puede derivar, con motivo
+    obligatorio. El ticket no cambia; la visita vuelve a `espera` en el área
+    destino y entra al final de su cola.
+    """
+    service = _visit_service(db, with_audit=True)
+    person_id, full_name = await _resolve_actor(db, current_user)
+
+    target = await get_area_by_name(db, body.to_department)
+    if target is None or not target.active:
+        raise HTTPException(
+            status_code=400, detail="El área destino no existe o está inactiva"
+        )
+
+    before = await service.visit_repo.get(visit_id)
+    previous_department = before.department if before is not None else None
+
+    try:
+        outcome = await service.derive(
+            visit_id,
+            to_department=target.name,
+            to_area_id=target.id,
+            reason=body.reason,
+            actor_person_id=person_id,
+            actor_name=full_name,
+            expected_status=body.expected_status,
+        )
+    except VisitPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except VisitStatusConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except VisitFlowError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if outcome is None:
+        raise HTTPException(status_code=404, detail="Visita no encontrada")
+
+    # Publicar el evento solo con la transacción confirmada: si el commit
+    # falla, la consola no debe recargar un estado que no existe.
+    await _safe_commit(db)
+    passage = (
+        await service.passage_repo.get_open(visit_id)
+        if service.passage_repo is not None
+        else None
+    )
+    visit = outcome.visit
+    response = VisitPublic.model_validate(
+        visit,
+        update={
+            **_visit_names_update(visit),
+            "queue_entered_at": passage.entered_at if passage is not None else None,
+        },
+    )
+    await visit_ws_manager.publish("visit.derived", response)
+    await visit_ws_manager.publish(
+        "visit.transitioned",
+        {
+            "visit_id": str(visit_id),
+            "from_status": "en_atencion",
+            "to_status": VisitStatus.ESPERA.value,
+            "department": target.name,
+            "actor_person_id": person_id,
+        },
+    )
+    await turn_ws_manager.publish_refresh(target.name)
+    await turn_ws_manager.publish_refresh(previous_department)
     return response
 
 
 @router.patch("/{visit_id}/intake", response_model=VisitPublic)
 async def intake_visit(visit_id: UUID, body: VisitIntake, db: DbSession) -> VisitPublic:
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     try:
         visit = await service.intake(visit_id, body)
     except ContributorRifConflict as exc:
@@ -753,7 +887,9 @@ async def intake_visit(visit_id: UUID, body: VisitIntake, db: DbSession) -> Visi
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
     response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.updated", response)
+    await turn_ws_manager.publish_refresh(response.department)
     return response
 
 
@@ -775,27 +911,28 @@ async def close_visit(
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
     response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.closed", response)
     await visit_ws_manager.publish("visit.transitioned", {
         "visit_id": str(visit_id),
         "from_status": "en_atencion",
-        "to_status": visit.status.value,
+        "to_status": visit.status.value if isinstance(visit.status, VisitStatus) else str(visit.status),
         "department": visit.department,
         "actor_person_id": person_id,
     })
+    await turn_ws_manager.publish_refresh(visit.department)
     return response
 
 
 @router.patch("/{visit_id}", response_model=VisitPublic)
 async def update_visit(
-    visit_id: UUID, visit_data: VisitUpdate, db: AsyncSession = Depends(get_db)
+    visit_id: UUID,
+    visit_data: VisitUpdate,
+    db: AsyncSession = Depends(get_db),
+    _current_user: CurrentUser = Depends(require_operator),
 ) -> VisitPublic:
     """Corrige campos editables de una visita."""
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     try:
         visit = await service.update(visit_id, visit_data)
     except ValueError as exc:
@@ -806,7 +943,9 @@ async def update_visit(
         visit,
         update=_visit_names_update(visit),
     )
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.updated", response)
+    await turn_ws_manager.publish_refresh(response.department)
     return response
 
 @router.patch("/{visit_id}/exit", response_model=VisitPublic)
@@ -831,14 +970,16 @@ async def register_salida(
         visit,
         update=_visit_names_update(visit),
     )
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.exited", response)
     await visit_ws_manager.publish("visit.transitioned", {
         "visit_id": str(visit_id),
         "from_status": "en_atencion",
-        "to_status": visit.status.value,
+        "to_status": visit.status.value if isinstance(visit.status, VisitStatus) else str(visit.status),
         "department": visit.department,
         "actor_person_id": person_id,
     })
+    await turn_ws_manager.publish_refresh(visit.department)
     return response
 
 
@@ -875,6 +1016,7 @@ async def transition_visit(
         raise HTTPException(status_code=404, detail="Visita no encontrada")
     visit = outcome.visit
     response = VisitPublic.model_validate(visit, update=_visit_names_update(visit))
+    await _safe_commit(db)
     # Meta enriquecida: el tablero de gerencia usa área, actor y reversión
     # sin reconsultar la auditoría.
     await visit_ws_manager.publish("visit.transitioned", {
@@ -887,6 +1029,7 @@ async def transition_visit(
         "is_reversal": outcome.is_reversal,
     })
     await visit_ws_manager.publish("visit.updated", response)
+    await turn_ws_manager.publish_refresh(visit.department)
     return response
 
 
@@ -964,12 +1107,10 @@ async def delete_visit(
     _: object = Depends(require_admin),
 ) -> None:
     """Borrado logico de visita (soft delete)."""
-    service = VisitService(
-        contributor_repo=PostgresContributorRepository(db),
-        fiscal_repo=PostgresFiscalRepository(db),
-        visit_repo=PostgresVisitRepository(db),
-    )
+    service = _visit_service(db)
     visit = await service.soft_delete(visit_id)
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
+    await _safe_commit(db)
     await visit_ws_manager.publish("visit.deleted", {"id": str(visit_id)})
+    await turn_ws_manager.publish_refresh(visit.department)

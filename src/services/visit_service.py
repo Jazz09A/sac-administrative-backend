@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
@@ -11,6 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from src.domain.repositories.contributor_repository import ContributorRepository
 from src.domain.repositories.fiscal_repository import FiscalRepository
 from src.domain.repositories.visit_audit_repository import VisitAuditRepository
+from src.domain.repositories.visit_handoff_repository import VisitHandoffRepository
+from src.domain.repositories.visit_passage_repository import VisitPassageRepository
 from src.domain.repositories.visit_repository import VisitRepository
 from src.models.visit import (
     CLOSE_STATUSES,
@@ -29,11 +31,20 @@ from src.models.visit import (
 from src.models.visit_audit import (
     ActiveAttentionItem,
     AreaReportItem,
+    DerivationReportItem,
     OfficerReportItem,
     ReversalReportItem,
     VisitAction,
 )
+from src.models.visit_passage import (
+    END_REASON_EXIT,
+    END_REASON_HANDOFF,
+    END_REASON_REJECTED,
+    END_REASON_REPROGRAMMED,
+    VisitPassage,
+)
 from src.services.transition_matrix import (
+    MIN_REVERSAL_REASON_LENGTH,
     NOOP_MOVES,
     REVERSAL_MOVES,
     classify_transition,
@@ -42,6 +53,7 @@ from src.services.transition_matrix import (
 )
 
 _TICKET_ALLOCATE_ATTEMPTS = 3
+MIN_DERIVATION_REASON_LENGTH = MIN_REVERSAL_REASON_LENGTH
 
 
 @dataclass
@@ -68,8 +80,26 @@ class VisitStatusConflict(ValueError):
     """El estado de la visita cambió respecto al que vio el cliente (409)."""
 
 
+class VisitPermissionError(ValueError):
+    """Solo el funcionario que atendió puede derivar la visita (403)."""
+
+
 class AuditNotConfigured(RuntimeError):
     """transition() exige repositorio de auditoría: nunca se audita en silencio."""
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _local_day_bounds_utc(target_date: date) -> tuple[datetime, datetime]:
+    start = datetime.combine(target_date, time.min, tzinfo=VENEZUELA_TZ)
+    end = datetime.combine(target_date + timedelta(days=1), time.min, tzinfo=VENEZUELA_TZ)
+    return start.astimezone(UTC), end.astimezone(UTC)
 
 
 def resolve_visit_list_entry_date(
@@ -121,11 +151,15 @@ class VisitService:
         fiscal_repo: FiscalRepository,
         visit_repo: VisitRepository,
         audit_repo: VisitAuditRepository | None = None,
+        passage_repo: VisitPassageRepository | None = None,
+        handoff_repo: VisitHandoffRepository | None = None,
     ):
         self.contributor_repo = contributor_repo
         self.fiscal_repo = fiscal_repo
         self.visit_repo = visit_repo
         self.audit_repo = audit_repo
+        self.passage_repo = passage_repo
+        self.handoff_repo = handoff_repo
 
     async def create(self, visit_in: VisitCreate) -> Visit:
         last_error: IntegrityError | None = None
@@ -177,7 +211,22 @@ class VisitService:
             "ticket_no": ticket_no,
             "status": VisitStatus.ESPERA,
         }
-        return await self.visit_repo.create(visit_data, responsible_snapshot=responsible_person)
+        visit = await self.visit_repo.create(
+            visit_data, responsible_snapshot=responsible_person
+        )
+        if self.passage_repo is not None:
+            entered_at = datetime.combine(
+                entry_date, entry_time, tzinfo=VENEZUELA_TZ
+            ).astimezone(UTC)
+            await self.passage_repo.create(
+                {
+                    "visit_id": visit.id,
+                    "sequence": 1,
+                    "area_name": visit_in.department,
+                    "entered_at": entered_at,
+                }
+            )
+        return visit
 
     async def _resolve_fiscal(self, fiscal_identifier: str | None):
         if fiscal_identifier is None:
@@ -301,6 +350,12 @@ class VisitService:
         if extra_payload:
             payload.update(extra_payload)
 
+        # Reabrir atención (reversión de un cierre): el cierre deja de valer.
+        if target_value == VisitStatus.EN_ATENCION.value and current in {
+            status.value for status in CLOSE_STATUSES
+        }:
+            payload["closed_at"] = None
+
         updated = await self.visit_repo.update(visit_id, payload)
         if updated is None:
             return None
@@ -315,6 +370,15 @@ class VisitService:
                 "actor_person_id": actor_person_id,
                 "actor_name": actor_name,
             }
+        )
+        await self._apply_passage_transition(
+            visit_id=visit_id,
+            from_status=current,
+            to_status=target_value,
+            at=now,
+            actor_person_id=actor_person_id,
+            actor_name=actor_name,
+            department=updated.department,
         )
         return TransitionOutcome(
             visit=updated,
@@ -336,6 +400,107 @@ class VisitService:
             "date": local.date(),
             "time": local.time().replace(tzinfo=None, microsecond=0),
         }
+
+    async def _apply_passage_transition(
+        self,
+        *,
+        visit_id: UUID,
+        from_status: str,
+        to_status: str,
+        at: datetime,
+        actor_person_id: str,
+        actor_name: str | None,
+        department: str | None,
+    ) -> None:
+        """Mantiene el pasaje alineado con la transición de estado.
+
+        El pasaje es la fuente de verdad de los reportes; la visita conserva
+        sus campos por compatibilidad. Si no hay repositorio de pasajes
+        (tests viejos), no hace nada.
+        """
+        if self.passage_repo is None:
+            return
+        passage = await self.passage_repo.get_open(visit_id)
+
+        close_values = {status.value for status in CLOSE_STATUSES}
+
+        if from_status == VisitStatus.ESPERA.value and to_status == VisitStatus.EN_ATENCION.value:
+            if passage is not None:
+                await self.passage_repo.update(
+                    passage.id,
+                    {
+                        "called_at": at,
+                        "called_by_person_id": actor_person_id or None,
+                        "called_by_name": actor_name,
+                    },
+                )
+            return
+
+        if to_status == VisitStatus.FINALIZADO.value:
+            if passage is not None:
+                await self.passage_repo.update(
+                    passage.id,
+                    {"ended_at": at, "end_reason": END_REASON_EXIT},
+                )
+            return
+
+        if from_status == VisitStatus.EN_ATENCION.value and to_status in close_values:
+            if passage is not None:
+                await self.passage_repo.update(passage.id, {"closed_at": at})
+            return
+
+        if from_status in close_values and to_status == VisitStatus.EN_ATENCION.value:
+            if passage is not None:
+                await self.passage_repo.update(passage.id, {"closed_at": None})
+            return
+
+        if to_status == VisitStatus.ESPERA.value and (
+            from_status == VisitStatus.EN_ATENCION.value or from_status in close_values
+        ):
+            if passage is not None:
+                await self.passage_repo.update(
+                    passage.id,
+                    {
+                        "called_at": None,
+                        "called_by_person_id": None,
+                        "called_by_name": None,
+                        "closed_at": None,
+                    },
+                )
+            return
+
+        if from_status in {
+            VisitStatus.RECHAZADO.value,
+            VisitStatus.REPROGRAMADO.value,
+        } and to_status == VisitStatus.ESPERA.value:
+            if passage is not None:
+                await self.passage_repo.update(
+                    passage.id, {"ended_at": None, "end_reason": None}
+                )
+            elif department:
+                await self.passage_repo.create(
+                    {
+                        "visit_id": visit_id,
+                        "sequence": await self.passage_repo.next_sequence(visit_id),
+                        "area_name": department,
+                        "entered_at": at,
+                    }
+                )
+            return
+
+        if to_status in {
+            VisitStatus.RECHAZADO.value,
+            VisitStatus.REPROGRAMADO.value,
+        }:
+            if passage is not None:
+                reason = (
+                    END_REASON_REJECTED
+                    if to_status == VisitStatus.RECHAZADO.value
+                    else END_REASON_REPROGRAMMED
+                )
+                await self.passage_repo.update(
+                    passage.id, {"ended_at": at, "end_reason": reason}
+                )
 
     async def call(
         self,
@@ -392,6 +557,131 @@ class VisitService:
             extra_payload=payload_extra,
         )
         return outcome.visit if outcome is not None else None
+
+    async def derive(
+        self,
+        visit_id: UUID,
+        *,
+        to_department: str,
+        reason: str,
+        actor_person_id: str,
+        actor_name: str | None = None,
+        expected_status: str | None = None,
+        to_area_id: int | None = None,
+        at: datetime | None = None,
+    ) -> TransitionOutcome | None:
+        """Deriva una visita en atención a otra área.
+
+        Reglas: solo desde `en_atencion`, solo quien hizo la última llamada,
+        motivo obligatorio y área destino distinta. Cierra el pasaje actual
+        (`handoff`) y abre uno nuevo en el destino; el ticket no cambia.
+        """
+        if self.audit_repo is None or self.passage_repo is None or self.handoff_repo is None:
+            raise AuditNotConfigured(
+                "derive() requiere audit_repo, passage_repo y handoff_repo"
+            )
+
+        visit = await self.visit_repo.get(visit_id)
+        if visit is None:
+            return None
+
+        current = (
+            visit.status.value if isinstance(visit.status, VisitStatus) else str(visit.status)
+        )
+        if expected_status is not None and current != expected_status:
+            raise VisitStatusConflict(
+                f"La visita cambió de estado: esperaba {expected_status}, está en {current}"
+            )
+        if current != VisitStatus.EN_ATENCION.value:
+            raise VisitFlowError("Solo se puede derivar una visita en atención")
+
+        target = (to_department or "").strip()
+        if not target:
+            raise VisitFlowError("El área destino es obligatoria")
+        current_area = (visit.department or "").strip()
+        if current_area and target.lower() == current_area.lower():
+            raise VisitFlowError("El área destino debe ser distinta del área actual")
+
+        clean_reason = (reason or "").strip()
+        if len(clean_reason) < MIN_DERIVATION_REASON_LENGTH:
+            raise VisitFlowError(
+                "La derivación exige una razón de al menos "
+                f"{MIN_DERIVATION_REASON_LENGTH} caracteres"
+            )
+
+        passage = await self.passage_repo.get_open(visit_id)
+        if passage is None:
+            raise VisitFlowError("La visita no tiene un pasaje abierto")
+        caller = (passage.called_by_person_id or "").strip()
+        if not caller:
+            raise VisitFlowError("La visita no tiene funcionario que la haya llamado")
+        if caller.lower() != (actor_person_id or "").strip().lower():
+            raise VisitPermissionError(
+                "Solo el funcionario que atendió la visita puede derivarla"
+            )
+
+        now = at or datetime.now(UTC)
+        from_area = (passage.area_name or current_area or "").strip()
+
+        # Cerrar el tramo actual antes de abrir el nuevo: el índice parcial
+        # exige un solo pasaje abierto por visita.
+        await self.passage_repo.update(
+            passage.id,
+            {"ended_at": now, "end_reason": END_REASON_HANDOFF},
+        )
+        sequence = await self.passage_repo.next_sequence(visit_id)
+        await self.passage_repo.create(
+            {
+                "visit_id": visit_id,
+                "sequence": sequence,
+                "area_id": to_area_id,
+                "area_name": target,
+                "entered_at": now,
+            }
+        )
+
+        updated = await self.visit_repo.update(
+            visit_id,
+            {
+                "department": target,
+                "status": VisitStatus.ESPERA.value,
+                "called_at": None,
+                "closed_at": None,
+            },
+        )
+        if updated is None:
+            return None
+
+        await self.audit_repo.record_transition(
+            {
+                "visit_id": visit_id,
+                "from_status": VisitStatus.EN_ATENCION.value,
+                "to_status": VisitStatus.ESPERA.value,
+                "is_reversal": False,
+                "reason": clean_reason,
+                "actor_person_id": actor_person_id,
+                "actor_name": actor_name,
+            }
+        )
+        await self.handoff_repo.record(
+            {
+                "visit_id": visit_id,
+                "from_passage_id": passage.id,
+                "from_area_name": from_area or "Sin área",
+                "to_area_name": target,
+                "reason": clean_reason,
+                "actor_person_id": actor_person_id,
+                "actor_name": actor_name,
+            }
+        )
+        return TransitionOutcome(
+            visit=updated,
+            from_status=VisitStatus.EN_ATENCION.value,
+            to_status=VisitStatus.ESPERA.value,
+            is_reversal=False,
+            actor_person_id=actor_person_id,
+            actor_name=actor_name,
+        )
 
     async def intake(self, visit_id: UUID, body: VisitIntake) -> Visit | None:
         visit = await self.visit_repo.get(visit_id)
@@ -486,7 +776,22 @@ class VisitService:
             return None
         transitions = await self.audit_repo.list_transitions(visit_id)
         actions = await self.audit_repo.list_actions(visit_id)
-        return {"transitions": transitions, "actions": actions}
+        passages = (
+            await self.passage_repo.list_all_for_visit(visit_id)
+            if self.passage_repo is not None
+            else []
+        )
+        handoffs = (
+            await self.handoff_repo.list_by_visit(visit_id)
+            if self.handoff_repo is not None
+            else []
+        )
+        return {
+            "transitions": transitions,
+            "actions": actions,
+            "passages": passages,
+            "handoffs": handoffs,
+        }
 
     async def day_metrics(self, target_date: date) -> VisitDayMetrics:
         visits = await self.visit_repo.list_by_entry_date(target_date)
@@ -494,8 +799,6 @@ class VisitService:
         in_service = 0
         closed = 0
         exited = 0
-        waits: list[int] = []
-        attentions: list[int] = []
         stays: list[int] = []
         for visit in visits:
             if visit.status == VisitStatus.ESPERA:
@@ -513,12 +816,34 @@ class VisitService:
                 closed_at=visit.closed_at,
                 exit_at=visit.exit_at,
             )
-            if metrics["wait_seconds"] is not None:
-                waits.append(metrics["wait_seconds"])
-            if metrics["attention_seconds"] is not None:
-                attentions.append(metrics["attention_seconds"])
             if metrics["stay_seconds"] is not None:
                 stays.append(metrics["stay_seconds"])
+
+        waits: list[int] = []
+        attentions: list[int] = []
+        if self.passage_repo is None:
+            # Compatibilidad con servicios sin repositorio de pasajes.
+            for visit in visits:
+                metrics = visit_duration_metrics(
+                    entry_date=visit.entry_date,
+                    entry_time=visit.entry_time,
+                    called_at=visit.called_at,
+                    closed_at=visit.closed_at,
+                    exit_at=visit.exit_at,
+                )
+                if metrics["wait_seconds"] is not None:
+                    waits.append(metrics["wait_seconds"])
+                if metrics["attention_seconds"] is not None:
+                    attentions.append(metrics["attention_seconds"])
+        else:
+            rows = await self.passage_repo.list_by_entry_date(target_date)
+            for passage, _visit in rows:
+                wait, attention = self._passage_durations(passage)
+                if wait is not None:
+                    waits.append(wait)
+                if attention is not None:
+                    attentions.append(attention)
+
         return VisitDayMetrics(
             target_date=target_date,
             waiting=waiting,
@@ -541,10 +866,44 @@ class VisitService:
             if not fiscal.status:
                 raise ValueError("Fiscal inactivo")
             payload["fiscal_id"] = fiscal.id
-        return await self.visit_repo.update(visit_id, payload)
+
+        current = await self.visit_repo.get(visit_id)
+        if current is None:
+            return None
+
+        new_entry_date = payload.get("entry_date", current.entry_date)
+        new_entry_time = payload.get("entry_time", current.entry_time)
+        entry_changed = (
+            new_entry_date != current.entry_date or new_entry_time != current.entry_time
+        )
+        first_passage: VisitPassage | None = None
+        if entry_changed and self.passage_repo is not None:
+            passages = await self.passage_repo.list_all_for_visit(visit_id)
+            first_passage = passages[0] if passages else None
+            if first_passage is not None and first_passage.called_at is not None:
+                raise VisitFlowError(
+                    "No se puede cambiar la hora de ingreso después de la primera llamada"
+                )
+
+        updated = await self.visit_repo.update(visit_id, payload)
+        if updated is not None and entry_changed and first_passage is not None:
+            entered_at = datetime.combine(
+                new_entry_date, new_entry_time, tzinfo=VENEZUELA_TZ
+            ).astimezone(UTC)
+            await self.passage_repo.update(  # type: ignore[union-attr]
+                first_passage.id, {"entered_at": entered_at}
+            )
+        return updated
 
     async def mark_as_attended(self, visit_id: UUID) -> Visit | None:
-        return await self.visit_repo.mark_as_attended(visit_id)
+        visit = await self.visit_repo.mark_as_attended(visit_id)
+        if visit is not None and self.passage_repo is not None:
+            passage = await self.passage_repo.get_open(visit_id)
+            if passage is not None:
+                await self.passage_repo.update(
+                    passage.id, {"closed_at": datetime.now(UTC)}
+                )
+        return visit
 
     async def soft_delete(self, visit_id: UUID) -> Visit | None:
         return await self.visit_repo.soft_delete(visit_id)
@@ -599,6 +958,45 @@ class VisitService:
     # Reportes F4: por área, por funcionario, reversiones y atención en vivo
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _report_range(
+        date_from: date | None, date_to: date | None
+    ) -> tuple[datetime | None, datetime | None]:
+        """Rango local (Venezuela) convertido a UTC para comparar `entered_at`."""
+        entered_from = (
+            datetime.combine(date_from, time.min, tzinfo=VENEZUELA_TZ).astimezone(UTC)
+            if date_from is not None
+            else None
+        )
+        entered_to = (
+            datetime.combine(
+                date_to + timedelta(days=1), time.min, tzinfo=VENEZUELA_TZ
+            ).astimezone(UTC)
+            if date_to is not None
+            else None
+        )
+        return entered_from, entered_to
+
+    @staticmethod
+    def _passage_durations(
+        passage: VisitPassage,
+    ) -> tuple[int | None, int | None]:
+        """Espera y atención del tramo, en segundos. Nunca negativos."""
+        entered = _utc(passage.entered_at)
+        called = _utc(passage.called_at)
+        closed = _utc(passage.closed_at)
+        wait = (
+            max(0, int((called - entered).total_seconds()))
+            if entered is not None and called is not None
+            else None
+        )
+        attention = (
+            max(0, int((closed - called).total_seconds()))
+            if called is not None and closed is not None
+            else None
+        )
+        return wait, attention
+
     async def report_areas(
         self,
         *,
@@ -608,55 +1006,126 @@ class VisitService:
     ) -> list[AreaReportItem]:
         """Agregado por área del rango: volúmenes y tiempos promedio.
 
-        La agregación es en memoria (los rangos operativos son cortos) para
-        reusar exactamente la misma fórmula de métricas de day_metrics.
+        Con pasajes, una persona derivada de A a B cuenta una atención en
+        cada área con sus propios tiempos. `visitas` sigue siendo el número
+        de personas distintas. Sin repositorio de pasajes (tests viejos) se
+        usa la lógica anterior sobre la visita completa.
         """
-        visits = await self.visit_repo.list_by_entry_date_range(
-            date_from=date_from, date_to=date_to, department=department
-        )
-        groups: dict[str, list[Visit]] = {}
-        for visit in visits:
-            key = (visit.department or "").strip() or "Sin área"
-            groups.setdefault(key, []).append(visit)
+        if self.passage_repo is None:
+            visits = await self.visit_repo.list_by_entry_date_range(
+                date_from=date_from, date_to=date_to, department=department
+            )
+            groups_legacy: dict[str, list[Visit]] = {}
+            for visit in visits:
+                key = (visit.department or "").strip() or "Sin área"
+                groups_legacy.setdefault(key, []).append(visit)
 
+            legacy_items: list[AreaReportItem] = []
+            for name in sorted(groups_legacy):
+                bucket = groups_legacy[name]
+                waits: list[int] = []
+                attentions: list[int] = []
+                esperas = en_atencion = cerradas = finalizadas = 0
+                for visit in bucket:
+                    status_value = (
+                        visit.status.value
+                        if isinstance(visit.status, VisitStatus)
+                        else str(visit.status)
+                    )
+                    if status_value == VisitStatus.ESPERA.value:
+                        esperas += 1
+                    elif status_value == VisitStatus.EN_ATENCION.value:
+                        en_atencion += 1
+                    elif status_value == VisitStatus.FINALIZADO.value:
+                        finalizadas += 1
+                    else:
+                        cerradas += 1
+                    metrics = visit_duration_metrics(
+                        entry_date=visit.entry_date,
+                        entry_time=visit.entry_time,
+                        called_at=visit.called_at,
+                        closed_at=visit.closed_at,
+                        exit_at=visit.exit_at,
+                    )
+                    if metrics["wait_seconds"] is not None:
+                        waits.append(metrics["wait_seconds"])
+                    if metrics["attention_seconds"] is not None:
+                        attentions.append(metrics["attention_seconds"])
+                legacy_items.append(
+                    AreaReportItem(
+                        department=name,
+                        total=len(bucket),
+                        visitas=len(bucket),
+                        atenciones=len(bucket),
+                        esperas=esperas,
+                        esperando=esperas,
+                        en_atencion=en_atencion,
+                        cerradas=cerradas,
+                        finalizadas=finalizadas,
+                        avg_wait_seconds=_average(waits),
+                        avg_attention_seconds=_average(attentions),
+                    )
+                )
+            return legacy_items
+
+        entered_from, entered_to = self._report_range(date_from, date_to)
+        rows = await self.passage_repo.list_by_entry_range(
+            entered_from=entered_from,
+            entered_to=entered_to,
+            department=department,
+        )
+        groups: dict[str, list[tuple[VisitPassage, Visit]]] = {}
+        for passage, visit in rows:
+            key = (passage.area_name or "").strip() or "Sin área"
+            groups.setdefault(key, []).append((passage, visit))
+
+        close_values = {status.value for status in CLOSE_STATUSES}
         items: list[AreaReportItem] = []
         for name in sorted(groups):
             bucket = groups[name]
+            visit_ids: set[UUID] = set()
             waits: list[int] = []
             attentions: list[int] = []
-            esperas = en_atencion = cerradas = finalizadas = 0
-            for visit in bucket:
+            esperando = en_atencion = cerradas = derivadas = finalizadas = 0
+            for passage, visit in bucket:
+                visit_ids.add(visit.id)
                 status_value = (
                     visit.status.value
                     if isinstance(visit.status, VisitStatus)
                     else str(visit.status)
                 )
-                if status_value == VisitStatus.ESPERA.value:
-                    esperas += 1
+                ended = _utc(passage.ended_at)
+                if ended is not None:
+                    if passage.end_reason == END_REASON_HANDOFF:
+                        derivadas += 1
+                    elif passage.end_reason == END_REASON_EXIT:
+                        finalizadas += 1
+                    if passage.closed_at is not None:
+                        cerradas += 1
+                elif status_value == VisitStatus.ESPERA.value:
+                    esperando += 1
                 elif status_value == VisitStatus.EN_ATENCION.value:
                     en_atencion += 1
+                elif status_value in close_values:
+                    cerradas += 1
                 elif status_value == VisitStatus.FINALIZADO.value:
                     finalizadas += 1
-                else:
-                    cerradas += 1
-                metrics = visit_duration_metrics(
-                    entry_date=visit.entry_date,
-                    entry_time=visit.entry_time,
-                    called_at=visit.called_at,
-                    closed_at=visit.closed_at,
-                    exit_at=visit.exit_at,
-                )
-                if metrics["wait_seconds"] is not None:
-                    waits.append(metrics["wait_seconds"])
-                if metrics["attention_seconds"] is not None:
-                    attentions.append(metrics["attention_seconds"])
+                wait, attention = self._passage_durations(passage)
+                if wait is not None:
+                    waits.append(wait)
+                if attention is not None:
+                    attentions.append(attention)
             items.append(
                 AreaReportItem(
                     department=name,
                     total=len(bucket),
-                    esperas=esperas,
+                    visitas=len(visit_ids),
+                    atenciones=len(bucket),
+                    esperas=esperando,
+                    esperando=esperando,
                     en_atencion=en_atencion,
                     cerradas=cerradas,
+                    derivadas=derivadas,
                     finalizadas=finalizadas,
                     avg_wait_seconds=_average(waits),
                     avg_attention_seconds=_average(attentions),
@@ -672,46 +1141,87 @@ class VisitService:
     ) -> list[OfficerReportItem]:
         """Quién atendió cuántas personas y en cuánto tiempo.
 
-        Quien llamó atiende: actor de la transición espera→en_atencion.
-        Si la visita fue llamada dos veces (reversión + re-llamada), la
-        última llamada es la válida: coincide con `visit.called_at`.
+        Con pasajes, la última llamada de **cada tramo** manda: el funcionario
+        de A y el de B cuentan su propia atención, aunque la visita sea la
+        misma. Sin pasajes se conserva la derivación desde la auditoría.
         """
-        if self.audit_repo is None:
-            raise AuditNotConfigured("report_officers() requiere audit_repo")
+        if self.passage_repo is None:
+            if self.audit_repo is None:
+                raise AuditNotConfigured("report_officers() requiere audit_repo")
+            rows = await self.audit_repo.list_call_transitions_in_range(
+                date_from=date_from, date_to=date_to
+            )
+            last_call: dict[UUID, tuple[Any, Visit]] = {}
+            for row in rows:
+                last_call[row["visit"].id] = (row["transition"], row["visit"])
 
-        rows = await self.audit_repo.list_call_transitions_in_range(
-            date_from=date_from, date_to=date_to
+            stats_legacy: dict[str, dict[str, Any]] = {}
+            for transition, visit in last_call.values():
+                actor_id = transition.actor_person_id
+                entry = stats_legacy.setdefault(
+                    actor_id,
+                    {
+                        "actor_name": transition.actor_name,
+                        "atenciones": 0,
+                        "waits": [],
+                        "attentions": [],
+                    },
+                )
+                if transition.actor_name and not entry["actor_name"]:
+                    entry["actor_name"] = transition.actor_name
+                entry["atenciones"] += 1
+                metrics = visit_duration_metrics(
+                    entry_date=visit.entry_date,
+                    entry_time=visit.entry_time,
+                    called_at=visit.called_at,
+                    closed_at=visit.closed_at,
+                    exit_at=visit.exit_at,
+                )
+                if metrics["wait_seconds"] is not None:
+                    entry["waits"].append(metrics["wait_seconds"])
+                if metrics["attention_seconds"] is not None:
+                    entry["attentions"].append(metrics["attention_seconds"])
+
+            legacy_items = [
+                OfficerReportItem(
+                    actor_person_id=actor_id,
+                    actor_name=entry["actor_name"],
+                    atenciones=entry["atenciones"],
+                    avg_wait_seconds=_average(entry["waits"]),
+                    avg_attention_seconds=_average(entry["attentions"]),
+                )
+                for actor_id, entry in stats_legacy.items()
+            ]
+            legacy_items.sort(key=lambda item: (-item.atenciones, item.actor_name or ""))
+            return legacy_items
+
+        entered_from, entered_to = self._report_range(date_from, date_to)
+        rows = await self.passage_repo.list_called_by_entry_range(
+            entered_from=entered_from, entered_to=entered_to
         )
-        last_call: dict[UUID, tuple[Any, Visit]] = {}
-        for row in rows:
-            last_call[row["visit"].id] = (row["transition"], row["visit"])
 
         stats: dict[str, dict[str, Any]] = {}
-        for transition, visit in last_call.values():
-            actor_id = transition.actor_person_id
+        for passage, _visit in rows:
+            actor_id = (passage.called_by_person_id or "").strip()
+            if not actor_id:
+                continue
             entry = stats.setdefault(
                 actor_id,
                 {
-                    "actor_name": transition.actor_name,
+                    "actor_name": passage.called_by_name,
                     "atenciones": 0,
                     "waits": [],
                     "attentions": [],
                 },
             )
-            if transition.actor_name and not entry["actor_name"]:
-                entry["actor_name"] = transition.actor_name
+            if passage.called_by_name and not entry["actor_name"]:
+                entry["actor_name"] = passage.called_by_name
             entry["atenciones"] += 1
-            metrics = visit_duration_metrics(
-                entry_date=visit.entry_date,
-                entry_time=visit.entry_time,
-                called_at=visit.called_at,
-                closed_at=visit.closed_at,
-                exit_at=visit.exit_at,
-            )
-            if metrics["wait_seconds"] is not None:
-                entry["waits"].append(metrics["wait_seconds"])
-            if metrics["attention_seconds"] is not None:
-                entry["attentions"].append(metrics["attention_seconds"])
+            wait, attention = self._passage_durations(passage)
+            if wait is not None:
+                entry["waits"].append(wait)
+            if attention is not None:
+                entry["attentions"].append(attention)
 
         items = [
             OfficerReportItem(
@@ -741,11 +1251,51 @@ class VisitService:
         )
         return [ReversalReportItem.model_validate(row) for row in rows]
 
+    async def list_derivations(
+        self,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        department: str | None = None,
+    ) -> list[DerivationReportItem]:
+        """Derivaciones del rango: origen, destino, motivo y funcionario."""
+        if self.handoff_repo is None:
+            raise AuditNotConfigured("list_derivations() requiere handoff_repo")
+        created_from, created_to = self._report_range(date_from, date_to)
+        rows = await self.handoff_repo.list_in_range(
+            created_from=created_from,
+            created_to=created_to,
+            department=department,
+        )
+        return [DerivationReportItem.model_validate(row) for row in rows]
+
     async def live_active(
         self, *, department: str | None = None
     ) -> list[ActiveAttentionItem]:
-        """Vista en vivo 'quién atiende qué': la última llamada de cada
-        visita en atención dice quién está atendiendo ahora."""
+        """Vista en vivo 'quién atiende qué'.
+
+        Con pasajes se lee el funcionario del tramo abierto, que es el único
+        vigente después de una derivación. Sin pasajes se conserva la
+        auditoría de la última llamada.
+        """
+        if self.passage_repo is not None:
+            rows = await self.passage_repo.list_open_by_area(department=department)
+            items = []
+            for passage, visit in rows:
+                contributor = visit.contributor
+                items.append(
+                    ActiveAttentionItem(
+                        visit_id=visit.id,
+                        ticket_no=visit.ticket_no,
+                        department=passage.area_name,
+                        contributor_name=contributor.name if contributor else None,
+                        actor_person_id=passage.called_by_person_id,
+                        actor_name=passage.called_by_name,
+                        called_at=passage.called_at,
+                    )
+                )
+            return items
+
         if self.audit_repo is None:
             raise AuditNotConfigured("live_active() requiere audit_repo")
         visits = await self.visit_repo.list_active(department=department)

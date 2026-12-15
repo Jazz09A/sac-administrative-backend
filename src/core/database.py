@@ -14,9 +14,11 @@ import src.models.contributor  # noqa: F401
 import src.models.face_template  # noqa: F401
 import src.models.fiscal  # noqa: F401
 import src.models.photo  # noqa: F401
+import src.models.turn  # noqa: F401
 import src.models.user  # noqa: F401
 import src.models.visit  # noqa: F401
 import src.models.visit_audit  # noqa: F401
+import src.models.visit_passage  # noqa: F401
 
 from .config import get_settings
 
@@ -32,7 +34,31 @@ async def init_db():
         await conn.execute(
             text("CREATE UNIQUE INDEX IF NOT EXISTS ix_visit_ticket_no ON visit (ticket_no)")
         )
-    
+        # Un solo tramo abierto por visita: la base impide dos derivaciones
+        # simultáneas aunque dos requests lean el mismo estado.
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_visit_passages_one_open "
+                "ON visit_passages (visit_id) WHERE ended_at IS NULL"
+            )
+        )
+
+    # Histórico: cada visita anterior a las derivaciones necesita su tramo
+    # inicial para que los reportes por área no salgan vacíos.
+    try:
+        from src.services.visit_passage_backfill import backfill_initial_passages
+
+        async with AsyncSessionLocal() as session:
+            created = await backfill_initial_passages(session)
+            if created:
+                await session.commit()
+    except Exception as exc:  # pragma: no cover - arranque defensivo
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "No se pudo crear el pasaje inicial de visitas históricas: %s", exc
+        )
+
     # Crear usuario admin inicial si no existe
     await _create_initial_admin()
 

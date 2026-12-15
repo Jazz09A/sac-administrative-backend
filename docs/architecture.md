@@ -64,10 +64,33 @@ erDiagram
         varchar object_key
         varchar bucket
     }
+    AREA_TURN_CONFIG {
+        int area_id PK
+        boolean enabled "opt-in por coordinación"
+    }
+    TURN_STATION {
+        int id PK
+        int area_id FK
+        varchar name "nombre o número del puesto"
+        uuid officer_user_id "nullable; único por puesto activo"
+        boolean show_officer_name
+        boolean active
+    }
+    TURN_CALL {
+        int id PK
+        uuid visit_id FK
+        int area_id FK
+        int station_id FK
+        varchar called_by_person_id
+        boolean is_recall
+    }
 
     CONTRIBUTOR ||--o{ VISIT : tiene
     CONTRIBUTOR ||--o{ FACE_TEMPLATES : galeria
     VISIT ||--o{ PHOTO : evidencia
+    AREA_TURN_CONFIG ||--o{ TURN_STATION : configura
+    TURN_STATION ||--o{ TURN_CALL : anuncia
+    VISIT ||--o{ TURN_CALL : registra
 ```
 
 ## 4. Capas
@@ -198,6 +221,12 @@ El frontend vive en `sac-access-control/` (`/gate/scan`, `lib/scan/`, `component
 Eventos publicados desde visitas: `visit.created`, `visit.called`, `visit.closed`, `visit.exited`, `visit.updated`, más legado `visit.attended` y `visit.deleted`.
 
 Mensaje: `{ type, occurred_at, payload }`. `POST /ws/visits/test-notification` solo si `ENVIRONMENT` es local/dev.
+
+`WS /api/v1/ws/turns/{area_id}`: canal **público** (sin JWT) para la TV de
+turnos del área — payload sanitizado, agrupado por `area_id` en
+`turn_ws_manager`. `turn.called` anuncia el llamado; `turn.refresh` indica
+que la cola cambió (por nombre de área) y la pantalla refetchea
+`GET /turns/display/{area_id}`.
 
 ## 10. Timestamps y zona horaria
 

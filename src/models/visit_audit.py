@@ -15,6 +15,7 @@ from sqlalchemy import Column
 from sqlmodel import Field, SQLModel
 
 from src.core.datetime_type import UtcNaiveDateTime
+from src.models.visit_passage import VisitHandoffPublic, VisitPassagePublic
 
 
 def _strip_optional(value: str | None) -> str | None:
@@ -116,6 +117,8 @@ class VisitAuditPublic(SQLModel):
     visit_id: UUID
     transitions: list[VisitTransitionPublic] = []
     actions: list[VisitActionPublic] = []
+    passages: list[VisitPassagePublic] = []
+    handoffs: list[VisitHandoffPublic] = []
 
 
 # ---------------------------------------------------------------------------
@@ -124,13 +127,23 @@ class VisitAuditPublic(SQLModel):
 
 
 class AreaReportItem(SQLModel):
-    """Agregado de un área en el rango consultado."""
+    """Agregado de un área en el rango consultado.
+
+    La base es el pasaje (estadía en el área), no la visita completa: una
+    persona derivada de A a B cuenta una atención en cada área, con sus
+    propios tiempos. `total`/`esperas` se conservan como alias de
+    compatibilidad (`atenciones`/`esperando`).
+    """
 
     department: str
     total: int = 0
+    visitas: int = 0
+    atenciones: int = 0
     esperas: int = 0
+    esperando: int = 0
     en_atencion: int = 0
     cerradas: int = 0
+    derivadas: int = 0
     finalizadas: int = 0
     avg_wait_seconds: Optional[float] = None
     avg_attention_seconds: Optional[float] = None
@@ -196,3 +209,25 @@ class ActiveAttentionItem(SQLModel):
 
 class ActiveAttentionResponse(SQLModel):
     items: list[ActiveAttentionItem] = []
+
+
+class DerivationReportItem(SQLModel):
+    """Una derivación: quién la hizo, de dónde a dónde y por qué."""
+
+    handoff_id: int
+    visit_id: UUID
+    ticket_no: Optional[str] = None
+    contributor_name: Optional[str] = None
+    from_area_name: str
+    to_area_name: str
+    reason: str
+    actor_person_id: str
+    actor_name: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class DerivationReportResponse(SQLModel):
+    date_from: date
+    date_to: date
+    total: int
+    items: list[DerivationReportItem] = []

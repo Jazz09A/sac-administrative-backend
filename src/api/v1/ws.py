@@ -14,6 +14,7 @@ from src.core.security import OPERATOR_ROLES, CurrentUser, get_current_user, ver
 from src.crud.areas import get_user_area_by_person_id
 from src.infrastructure.postgres.visit_postgres_repository import PostgresVisitRepository
 from src.models.visit import BOARD_STATUSES, VisitStatus
+from src.realtime.turn_ws_manager import DisplayScope, turn_ws_manager
 from src.realtime.visit_ws_manager import ConnectionScope, visit_ws_manager
 
 router = APIRouter()
@@ -100,6 +101,39 @@ async def visits_dashboard_websocket(websocket: WebSocket) -> None:
         pass
     finally:
         await visit_ws_manager.disconnect(websocket)
+
+
+@router.websocket("/turns/{area_id}")
+async def turns_display_websocket(websocket: WebSocket, area_id: int) -> None:
+    """Canal público de la pantalla de turnos del área (sin JWT).
+
+    Solo lectura y payload sanitizado (ticket + nombre abreviado + puesto):
+    la TV no tiene sesión y el JWT vence a los 30 minutos. Se cierra con
+    4404 si el área no tiene turnos activos y con 4429 si está saturada.
+    """
+    from src.api.v1.turns import build_area_display
+
+    try:
+        async with AsyncSessionLocal() as session:
+            display = await build_area_display(session, area_id)
+    except Exception:
+        display = None
+    if display is None:
+        await websocket.close(code=4404)
+        return
+
+    scope = DisplayScope(area_id=display.area_id, area_name=display.area_name)
+    if not await turn_ws_manager.connect(websocket, scope):
+        await websocket.close(code=4429)
+        return
+    try:
+        await websocket.send_json({"type": "turn.snapshot", "payload": display.model_dump(mode="json")})
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await turn_ws_manager.disconnect(websocket)
 
 
 @router.post("/visits/test-notification")

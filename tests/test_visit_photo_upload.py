@@ -65,6 +65,9 @@ class _FakeSession:
     async def flush(self) -> None:
         return None
 
+    async def commit(self) -> None:
+        return None
+
 
 class _FakeContributorRepository:
     def __init__(self, session: _FakeSession) -> None:
