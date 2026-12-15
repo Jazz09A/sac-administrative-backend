@@ -13,6 +13,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from src.services.scanning.ocr import (
     BuiltinOcrEngine,
     OcrEngineUnavailable,
+    RapidOcrEngine,
     TesseractEngine,
     build_ocr_engine,
 )
@@ -23,13 +24,51 @@ def test_build_engine_returns_none_when_disabled(monkeypatch: pytest.MonkeyPatch
     assert build_ocr_engine() is None
 
 
+def test_build_engine_prefers_rapidocr_in_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`auto` elige RapidOCR cuando el motor carga (orden: rapidocr → tesseract → builtin)."""
+
+    class _AvailableRapidOcr(RapidOcrEngine):
+        def available(self) -> bool:  # sin cargar los modelos ONNX en el test
+            return True
+
+    monkeypatch.setenv("SCAN_OCR_ENGINE", "auto")
+    monkeypatch.setattr(
+        "src.services.scanning.ocr.get_shared_engine",
+        lambda: _AvailableRapidOcr(),
+    )
+    engine = build_ocr_engine()
+    assert isinstance(engine, RapidOcrEngine)
+
+
 def test_build_engine_falls_back_to_builtin_without_tesseract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """`auto` cae al motor interno si RapidOCR no carga y Tesseract no existe."""
     monkeypatch.setenv("SCAN_OCR_ENGINE", "auto")
     monkeypatch.setenv("SCAN_OCR_TESSERACT_CMD", "/no/existe/tesseract")
+
+    def _no_rapidocr() -> RapidOcrEngine:
+        raise OcrEngineUnavailable("sin modelos")
+
+    monkeypatch.setattr("src.services.scanning.ocr.get_shared_engine", _no_rapidocr)
     engine = build_ocr_engine()
     assert isinstance(engine, BuiltinOcrEngine)
+
+
+def test_build_engine_uses_tesseract_when_rapidocr_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`auto` usa Tesseract cuando RapidOCR no está disponible."""
+
+    def _no_rapidocr() -> RapidOcrEngine:
+        raise OcrEngineUnavailable("sin modelos")
+
+    monkeypatch.setenv("SCAN_OCR_ENGINE", "auto")
+    monkeypatch.delenv("SCAN_OCR_TESSERACT_CMD", raising=False)
+    monkeypatch.setattr("src.services.scanning.ocr.get_shared_engine", _no_rapidocr)
+    engine = build_ocr_engine()
+    expected = TesseractEngine if TesseractEngine().available() else BuiltinOcrEngine
+    assert isinstance(engine, expected)
 
 
 def test_build_engine_raises_when_tesseract_is_required(
@@ -70,13 +109,14 @@ def test_run_invokes_tesseract_with_the_whitelist(
     source = tmp_path / "frame.png"
     source.write_bytes(b"png")
 
-    reading = engine._run(
+    tsv = engine._run(
         "/usr/bin/tesseract",
         source,
         whitelist="0123456789-",
         lang="spa",
         psm=6,
     )
+    reading = engine._parse_tsv(tsv)
 
     assert reading is not None
     assert reading.text == "12345678"

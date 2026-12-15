@@ -2,6 +2,7 @@
 FastAPI app principal. Modular routers.
 Última mod: 2026-04-17 09:03 | Changes: Init app, CORS, DB deps, v1 routers.
 """
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -31,16 +32,24 @@ async def lifespan(_: FastAPI):
         # Allow API startup even if DB is temporarily unavailable.
         _conditional_log(f"Database init skipped during startup: {exc}")
 
+    # Pre-carga del motor de escaneo: los modelos ONNX de RapidOCR tardan
+    # segundos en cargar y no deben hacerlo en el primer request de la garita.
+    if settings.SCAN_ENABLED:
+        try:
+            from starlette.concurrency import run_in_threadpool
+
+            from src.services.scanning.ocr import build_ocr_engine
+
+            await run_in_threadpool(build_ocr_engine)
+        except Exception as exc:
+            _conditional_log(f"OCR engine warm-up skipped: {exc}")
+
     # Guarda del broadcaster in-process (F3.5): el broadcast de WS vive en la
     # memoria de ESTE proceso. Con más de un worker cada proceso tendría su
     # propio set de conexiones y los eventos no cruzarían entre workers.
     import os
 
-    workers_env = (
-        os.environ.get("UVICORN_WORKERS")
-        or os.environ.get("WEB_CONCURRENCY")
-        or "1"
-    )
+    workers_env = os.environ.get("UVICORN_WORKERS") or os.environ.get("WEB_CONCURRENCY") or "1"
     try:
         if int(workers_env) > 1:
             logger.warning(
@@ -119,14 +128,17 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         headers=_cors_headers_for(request.headers.get("origin")),
     )
 
+
 # Health check
 @app.get("/health")
 async def health():
     return {"status": "healthy", "version": settings.VERSION}
+
 
 # API v1
 app.include_router(api_router, prefix=settings.API_V1_STR, tags=["v1"])
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

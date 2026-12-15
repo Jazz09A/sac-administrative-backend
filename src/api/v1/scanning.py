@@ -61,6 +61,29 @@ class ScanReadingPublic(BaseModel):
     engine: str
 
 
+class IdCardCandidatePublic(BaseModel):
+    nationality: str | None = None
+    digits: str
+    normalized: str
+    formatted: str
+    score: float
+    engine: str = ""
+    warnings: list[str] = Field(default_factory=list)
+
+
+class IdCardScanPublic(BaseModel):
+    """Extracción del anverso de la cédula venezolana (número con letra)."""
+
+    normalized: str
+    formatted: str
+    nationality: str | None = None
+    digits: str
+    warnings: list[str] = Field(default_factory=list)
+    candidates: list[IdCardCandidatePublic] = Field(default_factory=list)
+    frames_processed: int = 0
+    frames_agreed: int = 1
+
+
 class ScanDecisionPublic(BaseModel):
     """Decision de acceso en el mismo ciclo que la lectura del documento."""
 
@@ -73,6 +96,7 @@ class ScanDecisionPublic(BaseModel):
     contributor: ScanContributorPublic | None = None
     fiscal_officer: bool = False
     readings: list[ScanReadingPublic] = Field(default_factory=list)
+    id_card: IdCardScanPublic | None = None
 
 
 class ScanCapabilitiesPublic(BaseModel):
@@ -81,6 +105,7 @@ class ScanCapabilitiesPublic(BaseModel):
     ocr_engine: str | None = None
     code2d_client_side: bool = True
     max_upload_bytes: int
+    max_frames: int = 1
 
 
 def require_scan_enabled() -> None:
@@ -133,38 +158,51 @@ async def resolve_identifier(body: ScanResolveRequest, db: DbSession) -> ScanDec
 )
 async def read_document(
     db: DbSession,
-    image: Annotated[UploadFile, File(...)],
     settings: SettingsDep,
+    image: Annotated[UploadFile | None, File()] = None,
+    images: Annotated[list[UploadFile] | None, File()] = None,
 ) -> ScanDecisionPublic:
     """
-    Limpia la imagen, la lee con OCR restringido y resuelve el identificador.
+    Limpia la(s) imagen(es), la(s) lee con OCR y resuelve el identificador.
 
-    El recorte ya viene acotado por el cliente a la guia visual y comprimido a
-    unos pocos kilobytes: el servidor nunca recibe un video.
+    Acepta el campo legado ``image`` (un solo recorte) o ``images`` (rafaga
+    de hasta ``SCAN_MAX_FRAMES`` fotogramas de la cedula completa encuadrada
+    con la guia ID-1). El recorte ya viene acotado por el cliente a la guia
+    visual y comprimido a unos pocos kilobytes: el servidor nunca recibe un
+    video.
     """
-    if not image.filename:
+    uploads = [upload for upload in (images or []) if upload and upload.filename]
+    if image is not None and image.filename:
+        uploads.insert(0, image)
+    if not uploads:
         raise HTTPException(status_code=400, detail="La imagen es obligatoria")
-
-    data = await image.read()
-    await image.close()
-
-    if len(data) > settings.SCAN_MAX_UPLOAD_BYTES:
+    if len(uploads) > settings.SCAN_MAX_FRAMES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=(
-                "La imagen supera el maximo permitido "
-                f"({settings.SCAN_MAX_UPLOAD_BYTES} bytes). "
-                "Acercate al documento para que el recorte sea mas pequeno."
-            ),
+            detail=f"Se permiten hasta {settings.SCAN_MAX_FRAMES} imagenes por lectura.",
         )
 
-    try:
-        sniff_image_content_type(data)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    frames: list[bytes] = []
+    for upload in uploads:
+        data = await upload.read()
+        await upload.close()
+        if len(data) > settings.SCAN_MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    "La imagen supera el maximo permitido "
+                    f"({settings.SCAN_MAX_UPLOAD_BYTES} bytes). "
+                    "Acercate al documento para que el recorte sea mas pequeno."
+                ),
+            )
+        try:
+            sniff_image_content_type(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        frames.append(data)
 
     service = ScanService(db)
-    decision = await service.read_image(image_bytes=data, source=ScanSource.OCR)
+    decision = await service.read_images(image_bytes_list=frames, source=ScanSource.OCR)
     return ScanDecisionPublic(**decision.as_dict())
 
 

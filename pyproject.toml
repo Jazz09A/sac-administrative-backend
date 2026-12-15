@@ -18,6 +18,9 @@ dependencies = [
     "supabase>=2.29.0",
     "opencv-contrib-python-headless>=4.9.0,<5.0.0",
     "numpy>=1.26.0",
+    "aiosqlite>=0.22.1",
+    "pillow>=13.0.0",
+    "rapidocr-onnxruntime>=1.4.4",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +40,12 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 package = false
+# rapidocr-onnxruntime declara opencv-python (build con GUI): pisaria los
+# archivos de opencv-contrib-python-headless (mismo paquete cv2) y se pierde
+# cv2.face (LBPH de biometria). El override con marker imposible excluye la
+# distro del grafo; rapidocr solo hace `import cv2`, que sigue resolviendo a
+# la build contrib-headless.
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [tool.ruff]
 line-length = 100

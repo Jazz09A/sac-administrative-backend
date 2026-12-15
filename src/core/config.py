@@ -83,8 +83,11 @@ class Settings(BaseSettings):
     # Feature flag: con SCAN_ENABLED=false el módulo entero queda apagado
     # (las rutas de lectura responden 403 y la consola oculta la estación).
     SCAN_ENABLED: bool = False
-    # SCAN_OCR_ENGINE: auto | tesseract | builtin | off
+    # SCAN_OCR_ENGINE: auto | rapidocr | tesseract | builtin | off
     SCAN_OCR_ENGINE: str = "auto"
+    # Directorio opcional con modelos ONNX externos para RapidOCR
+    # (det/cls/rec). Vacío = usar los modelos empaquetados.
+    SCAN_OCR_MODEL_DIR: str = ""
     # Ruta absoluta al binario tesseract. Vacío = buscar en PATH.
     SCAN_OCR_TESSERACT_CMD: str = ""
     SCAN_OCR_LANG: str = "spa+eng"
@@ -98,6 +101,8 @@ class Settings(BaseSettings):
     SCAN_MIN_CONFIDENCE: float = 0.35
     # Tope de bytes para la imagen recortada que envía el cliente.
     SCAN_MAX_UPLOAD_BYTES: int = 262144
+    # Máximo de fotogramas por lectura en /scanning/ocr (ráfaga del cliente).
+    SCAN_MAX_FRAMES: int = 3
 
     @model_validator(mode="after")
     def validate_storage_settings(self) -> "Settings":

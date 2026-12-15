@@ -315,6 +315,7 @@ def test_capabilities_report_the_client_side_code_2d_path(
     assert capabilities["ocr_available"] is True
     assert capabilities["ocr_engine"] == "fake"
     assert capabilities["max_upload_bytes"] > 0
+    assert capabilities["max_frames"] == 3
 
 
 class _StubSettings:
@@ -322,6 +323,7 @@ class _StubSettings:
 
     SCAN_ENABLED = True
     SCAN_MAX_UPLOAD_BYTES = 262144
+    SCAN_MAX_FRAMES = 3
 
 
 def test_capabilities_report_the_feature_flag(monkeypatch: pytest.MonkeyPatch) -> None:

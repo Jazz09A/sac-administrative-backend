@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from ..preprocessing import encode_png
-from .base import OcrEngineUnavailable, OcrReading
+from .base import OcrEngineUnavailable, OcrReading, OcrWord
 
 BINARY_CANDIDATES = (
     "vendor/tesseract/bin/tesseract",
@@ -98,16 +98,48 @@ class TesseractEngine:
             source = Path(tmpdir) / "frame.png"
             source.write_bytes(png)
             for psm in psm_modes:
-                reading = self._run(
+                tsv = self._run(
                     command,
                     source,
                     whitelist=whitelist,
                     lang=resolved_lang,
                     psm=psm,
                 )
+                reading = self._parse_tsv(tsv)
                 if reading is not None:
                     readings.append(reading)
         return readings
+
+    def read_words(
+        self,
+        image: np.ndarray,
+        *,
+        whitelist: str,
+        lang: str = "spa+eng",
+        psm_modes: tuple[int, ...] = (6, 11),
+    ) -> list[OcrWord]:
+        """
+        Palabras sueltas con su caja en la imagen, para extractores por anclas.
+
+        Usa un solo modo de segmentación (el primero configurado): recorrer
+        varios psm duplicaría palabras en posiciones casi iguales.
+        """
+        command = self._require()
+        png = encode_png(image)
+        resolved_lang = self._resolve_lang(lang)
+        psm = psm_modes[0] if psm_modes else 11
+
+        with tempfile.TemporaryDirectory(prefix="sac-scan-") as tmpdir:
+            source = Path(tmpdir) / "frame.png"
+            source.write_bytes(png)
+            tsv = self._run(
+                command,
+                source,
+                whitelist=whitelist,
+                lang=resolved_lang,
+                psm=psm,
+            )
+        return self._parse_tsv_words(tsv)
 
     def _run(
         self,
@@ -117,7 +149,7 @@ class TesseractEngine:
         whitelist: str,
         lang: str,
         psm: int,
-    ) -> OcrReading | None:
+    ) -> str:
         args = [
             command,
             str(source),
@@ -147,7 +179,7 @@ class TesseractEngine:
                 f"{completed.stderr.decode('utf-8', 'ignore')[:200]}"
             )
 
-        return self._parse_tsv(completed.stdout.decode("utf-8", "ignore"))
+        return completed.stdout.decode("utf-8", "ignore")
 
     def _env(self) -> dict[str, str]:
         """Entorno de la invocación, con el tessdata configurable."""
@@ -239,6 +271,44 @@ class TesseractEngine:
         return OcrReading(
             text=text, confidence=max(0.0, min(1.0, average / 100.0)), engine="tesseract"
         )
+
+    @staticmethod
+    def _parse_tsv_words(payload: str) -> list[OcrWord]:
+        """Lee el TSV y devuelve cada palabra con su caja (left, top, w, h)."""
+        words: list[OcrWord] = []
+        for line in payload.splitlines()[1:]:
+            parts = line.split("\t")
+            if len(parts) < 12:
+                continue
+            if parts[0].strip() != "5":
+                continue
+            text = parts[11].strip()
+            if not text:
+                continue
+            try:
+                confidence = float(parts[10])
+            except ValueError:
+                confidence = -1.0
+            if confidence < 0:
+                continue
+            try:
+                box = (
+                    int(float(parts[6])),
+                    int(float(parts[7])),
+                    int(float(parts[8])),
+                    int(float(parts[9])),
+                )
+            except ValueError:
+                continue
+            words.append(
+                OcrWord(
+                    text=text,
+                    confidence=max(0.0, min(1.0, confidence / 100.0)),
+                    box=box,
+                    engine="tesseract",
+                )
+            )
+        return words
 
 
 def build_engine() -> TesseractEngine:
