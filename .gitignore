@@ -21,3 +21,8 @@ tools/
 
 data/storage/
 __pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/

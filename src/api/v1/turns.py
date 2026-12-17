@@ -1,7 +1,7 @@
 """
 API Turnos: config por área y puestos (admin), 'siguiente'/'repetir'
-(funcionario) y pantalla pública solo-lectura.
-Última mod: 2026-12-15 | Changes: módulo de turnos por coordinación.
+(funcionario), pantalla pública solo-lectura y enlace QR por visita.
+Última mod: 2026-12-17 | Changes: turnos — acceso público por QR.
 """
 
 from typing import Annotated
@@ -20,8 +20,10 @@ from src.infrastructure.postgres.turn_postgres_repository import PostgresTurnRep
 from src.models.turn import (
     AreaTurnConfigPublic,
     AreaTurnConfigUpdate,
+    TurnAccessPublic,
     TurnCallDisplay,
     TurnDisplayPublic,
+    TurnHolderPublic,
     TurnMeResponse,
     TurnNextIn,
     TurnNextResponse,
@@ -33,7 +35,12 @@ from src.models.user import User
 from src.models.visit import Visit, VisitPublic, VisitStatus
 from src.realtime.turn_ws_manager import turn_ws_manager
 from src.realtime.visit_ws_manager import visit_ws_manager
-from src.services.turn_service import TurnFlowError, TurnIntakeRequired, TurnService
+from src.services.turn_service import (
+    TurnAccessError,
+    TurnFlowError,
+    TurnIntakeRequired,
+    TurnService,
+)
 
 from .visits import _resolve_actor, _safe_commit, _visit_names_update, _visit_service
 
@@ -482,3 +489,63 @@ async def area_turn_display(area_id: int, db: DbSession) -> TurnDisplayPublic:
             status_code=404, detail="Esta coordinación no tiene pantalla de turnos"
         )
     return display
+
+
+# ---------------------------------------------------------------------------
+# Taquilla + teléfono: enlace de turno por QR
+# ---------------------------------------------------------------------------
+
+
+@router.post("/visits/{visit_id}/access", response_model=TurnAccessPublic)
+async def create_visit_turn_access(
+    visit_id: UUID,
+    db: DbSession,
+    _: object = Depends(require_operator),
+) -> TurnAccessPublic:
+    """Token secreto de la visita para el QR (get-or-create).
+
+    La taquilla lo pide al registrar el ingreso y muestra el QR; con ese
+    enlace la persona ve su turno en el teléfono. Un enlace ya liberado no
+    se re-emite (el número no se reutiliza).
+    """
+    service = _turn_service(db)
+    visit = await service.visit_service.visit_repo.get(visit_id)
+    if visit is None or visit.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Visita no encontrada")
+    try:
+        access = await service.ensure_turn_access(visit)
+    except TurnAccessError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    await _safe_commit(db)
+    return TurnAccessPublic(
+        visit_id=visit.id, ticket_no=visit.ticket_no, token=access.token
+    )
+
+
+@router.get("/public/{token}", response_model=TurnHolderPublic)
+async def holder_turn_state(token: str, db: DbSession) -> TurnHolderPublic:
+    """Estado del turno en el teléfono del portador (página pública).
+
+    Sin JWT a propósito: el enlace llega por QR. Responde 410 `released`
+    cuando la persona se retiró (número liberado) y 410 `expired` cuando el
+    enlace es de un día anterior (el orden se reinicia cada día). Solo
+    expone ticket, área, estado y posición en la cola.
+    """
+
+    async def _area_by_name(name: str):
+        try:
+            return await areas_crud.get_area_by_name(db, name)
+        except SQLAlchemyError:
+            return None
+
+    service = _turn_service(db)
+    try:
+        return await service.my_turn(token, area_resolver=_area_by_name)
+    except TurnAccessError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc

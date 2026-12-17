@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
-from src.models.turn import AreaTurnConfig, TurnCall, TurnStation
+from src.models.turn import AreaTurnConfig, TurnCall, TurnStation, VisitTurnAccess
 from src.models.visit import Visit
 
 
@@ -70,3 +70,19 @@ class TurnRepository(Protocol):
 
     async def lock_area_queue(self, area_id: int) -> None:
         """Serializa 'siguiente' por área (pg_advisory_xact_lock)."""
+
+    # -- acceso público (QR) ------------------------------------------------
+    async def get_turn_access(self, token: str) -> VisitTurnAccess | None:
+        """Enlace de turno por token secreto (None = no existe)."""
+
+    async def get_turn_access_by_visit(self, visit_id: UUID) -> VisitTurnAccess | None:
+        """Enlace de turno ya emitido para la visita (get-or-create)."""
+
+    async def create_turn_access(self, visit_id: UUID, token: str) -> VisitTurnAccess:
+        """Crea el enlace secreto de la visita (solo flush)."""
+
+    async def revoke_turn_access(self, visit_id: UUID, at: datetime) -> bool:
+        """Libera el enlace al retirarse. Idempotente: True si revocó uno."""
+
+    async def latest_call_for_visit(self, visit_id: UUID) -> TurnCall | None:
+        """Último llamado de la visita (puesto que la atiende / atendió)."""

@@ -8,7 +8,7 @@ pg_advisory_xact_lock en Postgres).
 from __future__ import annotations
 
 import sys
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -20,14 +20,20 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from src.models.area import Area
 from src.models.contributor import Contributor, ContributorType
 from src.models.turn import (
+    TURN_ACCESS_EXPIRED,
+    TURN_ACCESS_RELEASED,
+    TURN_HOLDER_IN_SERVICE,
+    TURN_HOLDER_WAITING,
     AreaTurnConfig,
     TurnCall,
     TurnNextIn,
     TurnStation,
+    VisitTurnAccess,
     short_name,
 )
-from src.models.visit import Visit, VisitStatus
+from src.models.visit import VENEZUELA_TZ, Visit, VisitStatus
 from src.services.turn_service import (
+    TurnAccessError,
     TurnFlowError,
     TurnIntakeRequired,
     TurnService,
@@ -147,6 +153,7 @@ class InMemoryTurnStore:
         self.calls: list[TurnCall] = []
         self.locked = 0
         self.current: Visit | None = None
+        self.accesses: dict[UUID, VisitTurnAccess] = {}
 
     def add_station(self, station: TurnStation) -> TurnStation:
         self.stations[station.id or 0] = station
@@ -232,6 +239,34 @@ class InMemoryTurnStore:
 
     async def lock_area_queue(self, area_id: int) -> None:
         self.locked += 1
+
+    # -- acceso público (QR) ------------------------------------------------
+    async def get_turn_access(self, token: str) -> VisitTurnAccess | None:
+        for access in self.accesses.values():
+            if access.token == token:
+                return access
+        return None
+
+    async def get_turn_access_by_visit(self, visit_id: UUID) -> VisitTurnAccess | None:
+        return self.accesses.get(visit_id)
+
+    async def create_turn_access(self, visit_id: UUID, token: str) -> VisitTurnAccess:
+        access = VisitTurnAccess(visit_id=visit_id, token=token)
+        self.accesses[visit_id] = access
+        return access
+
+    async def revoke_turn_access(self, visit_id: UUID, at: datetime) -> bool:
+        access = self.accesses.get(visit_id)
+        if access is None or access.revoked_at is not None:
+            return False
+        access.revoked_at = at
+        return True
+
+    async def latest_call_for_visit(self, visit_id: UUID) -> TurnCall | None:
+        for call in reversed(self.calls):
+            if call.visit_id == visit_id:
+                return call
+        return None
 
 
 def _service(
@@ -545,3 +580,133 @@ async def test_build_display_sanitiza_y_filtra() -> None:
     assert "V12345678" not in payload
     assert "cedula" not in payload
     assert "rif" not in payload
+
+
+# ---------------------------------------------------------------------------
+# acceso público por QR (ensure_turn_access / my_turn)
+# ---------------------------------------------------------------------------
+
+
+async def _resolve_area(name: str) -> Area | None:
+    return AREA if name == AREA.name else None
+
+
+def _today_visit(**kwargs: Any) -> Visit:
+    """Visita cuya fecha es hoy en Venezuela (no dispara `expired`)."""
+    visit = _visit(**kwargs)
+    visit.entry_date = datetime.now(VENEZUELA_TZ).date()
+    return visit
+
+
+async def test_ensure_turn_access_get_or_create() -> None:
+    visit = _today_visit()
+    service, store, *_ = _service([visit])
+
+    access = await service.ensure_turn_access(visit)
+    assert access.visit_id == visit.id
+    assert len(access.token) >= 43  # token_urlsafe(32)
+
+    again = await service.ensure_turn_access(visit)
+    assert again.token == access.token  # get-or-create: el QR no cambia
+
+
+async def test_ensure_turn_access_liberado_no_se_reemite() -> None:
+    visit = _today_visit()
+    service, store, *_ = _service([visit])
+
+    access = await service.ensure_turn_access(visit)
+    await store.revoke_turn_access(visit.id, datetime.now(UTC).replace(tzinfo=None))
+
+    with pytest.raises(TurnAccessError) as excinfo:
+        await service.ensure_turn_access(visit)
+    assert excinfo.value.code == "access_revoked"
+    assert excinfo.value.http_status == 409
+    # El token viejo sigue existiendo (nadie lo re-emite).
+    assert (await store.get_turn_access(access.token)) is not None
+
+
+async def test_my_turn_espera_con_posicion() -> None:
+    ahead = _today_visit(name="Pedro Rodriguez")
+    mine = _today_visit(name="Maria Perez")
+    service, store, *_ = _service([ahead, mine])
+
+    access = await service.ensure_turn_access(mine)
+    state = await service.my_turn(access.token, area_resolver=_resolve_area)
+
+    assert state.state == TURN_HOLDER_WAITING
+    assert state.ticket_no == mine.ticket_no
+    assert state.area_id == AREA.id
+    assert state.position == 1  # hay una persona antes
+    assert state.waiting_count == 2
+
+
+async def test_my_turn_en_atencion_muestra_puesto() -> None:
+    visit = _today_visit(status=VisitStatus.EN_ATENCION, name="Ana Diaz")
+    service, store, *_ = _service([visit])
+    station = store.add_station(_station())
+    now = datetime.now(UTC).replace(tzinfo=None)
+    await store.record_call(
+        visit_id=visit.id,
+        area_id=3,
+        station_id=station.id or 0,
+        called_by_person_id="V999",
+        called_at=now,
+    )
+
+    access = await service.ensure_turn_access(visit)
+    state = await service.my_turn(access.token, area_resolver=_resolve_area)
+
+    assert state.state == TURN_HOLDER_IN_SERVICE
+    assert state.station_name == "Módulo 2"
+    assert state.called_at is not None
+
+
+async def test_my_turn_liberado_responde_410() -> None:
+    visit = _today_visit()
+    service, store, *_ = _service([visit])
+    access = await service.ensure_turn_access(visit)
+    await store.revoke_turn_access(visit.id, datetime.now(UTC).replace(tzinfo=None))
+
+    with pytest.raises(TurnAccessError) as excinfo:
+        await service.my_turn(access.token, area_resolver=_resolve_area)
+    assert excinfo.value.code == TURN_ACCESS_RELEASED
+    assert excinfo.value.http_status == 410
+
+
+async def test_my_turn_expirado_otro_dia_responde_410() -> None:
+    visit = _visit()
+    visit.entry_date = datetime.now(VENEZUELA_TZ).date() - timedelta(days=1)
+    service, store, *_ = _service([visit])
+    access = await service.ensure_turn_access(visit)
+
+    with pytest.raises(TurnAccessError) as excinfo:
+        await service.my_turn(access.token, area_resolver=_resolve_area)
+    assert excinfo.value.code == TURN_ACCESS_EXPIRED
+    assert excinfo.value.http_status == 410
+
+
+async def test_my_turn_sin_token_responde_404() -> None:
+    service, *_ = _service([_today_visit()])
+
+    with pytest.raises(TurnAccessError) as excinfo:
+        await service.my_turn("no-existe", area_resolver=_resolve_area)
+    assert excinfo.value.code == "not_found"
+    assert excinfo.value.http_status == 404
+
+
+async def test_my_turn_no_expone_datos_personales() -> None:
+    import json
+
+    from fastapi.encoders import jsonable_encoder
+
+    visit = _today_visit(name="Pedro Rodriguez")
+    service, store, *_ = _service([visit])
+    access = await service.ensure_turn_access(visit)
+    state = await service.my_turn(access.token, area_resolver=_resolve_area)
+
+    payload = json.dumps(jsonable_encoder(state))
+    assert "V12345678" not in payload
+    assert "Pedro" not in payload
+    assert "cedula" not in payload
+    assert "rif" not in payload
+    assert "Consulta" not in payload  # motivo

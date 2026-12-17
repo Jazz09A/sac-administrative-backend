@@ -34,6 +34,7 @@ from src.infrastructure.postgres.contributor_postgres_repository import (
 )
 from src.infrastructure.postgres.fiscal_postgres_repository import PostgresFiscalRepository
 from src.infrastructure.postgres.photo_postgres_repository import PostgresPhotoRepository
+from src.infrastructure.postgres.turn_postgres_repository import PostgresTurnRepository
 from src.infrastructure.postgres.visit_handoff_postgres_repository import (
     PostgresVisitHandoffRepository,
 )
@@ -1017,6 +1018,11 @@ async def register_salida(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not visit:
         raise HTTPException(status_code=404, detail="Visita no encontrada")
+    # Libera el enlace de turno (QR): al retirarse, el número deja de estar
+    # disponible en el teléfono del portador y no se reutiliza.
+    await PostgresTurnRepository(db).revoke_turn_access(
+        visit_id, datetime.now(timezone.utc).replace(tzinfo=None)
+    )
     response = VisitPublic.model_validate(
         visit,
         update=_visit_names_update(visit),

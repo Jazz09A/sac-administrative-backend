@@ -28,6 +28,8 @@ Contrato: `docs/api_documentation.md`. Arquitectura: `docs/architecture.md`.
 
 Opt-in por área (`AreaTurnConfig.enabled`); el admin crea **puestos** (`TurnStation`) con funcionario fijo — asignar funcionario también lo **adscribe al área** en `user_areas` (la cola depende de la adscripción).
 
+- **Acceso por QR (página pública `/turno/{token}` en el teléfono):** `POST /turns/visits/{id}/access` (operador, get-or-create) emite el token que la taquilla imprime/muestra como QR tras registrar el ingreso; `GET /turns/public/{token}` (sin JWT) devuelve el estado personal (`waiting|in_service|finished` + posición en la cola). La tabla `visit_turn_access` (nueva, `create_all`) guarda el token; **`PATCH /visits/{id}/exit` lo revoca** → `410 released` (el número no se reutiliza) y un enlace de otro día responde `410 expired` (el orden diario ya lo da `ticket_no`). El teléfono se suscribe al WS público de su área (`/ws/turns/{area_id}`) y refetchea su snapshot.
+
 - `POST /turns/next` = botón "Siguiente": cierra la `en_atencion` del funcionario y llama a la primera `espera` del área. `422` con código `intake_required` si falta nombre/motivo (la UI pide el intake y reintenta). `POST /turns/recall` re-anuncia sin avanzar.
 - Pantalla pública **sin JWT**: `GET /turns/display/{area_id}` + `WS /ws/turns/{area_id}` (la TV no tiene sesión; el JWT de operador vence a los 30 min). Payload sanitizado: ticket, nombre abreviado ("Juan P."), puesto — nunca cédula/RIF/motivo.
 - `turn.refresh` se publica por **nombre** de área (los eventos de visitas solo conocen `department`); la pantalla refetchea su snapshot. El drag del kanban **no** anuncia en la TV — solo "Siguiente"/"Repetir".

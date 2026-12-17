@@ -1,6 +1,7 @@
 """Repositorio Postgres del módulo de turnos.
 
-Última mod: 2026-12-15 | Changes: turnos — config, puestos y llamados.
+Última mod: 2026-12-17 | Changes: turnos — config, puestos, llamados y
+acceso público por QR (`visit_turn_access`).
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
-from src.models.turn import AreaTurnConfig, TurnCall, TurnStation
+from src.models.turn import AreaTurnConfig, TurnCall, TurnStation, VisitTurnAccess
 from src.models.visit import Visit, VisitStatus
 from src.models.visit_passage import VisitPassage
 
@@ -198,3 +199,42 @@ class PostgresTurnRepository:
         await self.session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(area_id)}
         )
+
+    # -- acceso público (QR) ------------------------------------------------
+    async def get_turn_access(self, token: str) -> VisitTurnAccess | None:
+        result = await self.session.execute(
+            select(VisitTurnAccess).where(VisitTurnAccess.token == token)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_turn_access_by_visit(self, visit_id: UUID) -> VisitTurnAccess | None:
+        result = await self.session.execute(
+            select(VisitTurnAccess).where(VisitTurnAccess.visit_id == visit_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def create_turn_access(self, visit_id: UUID, token: str) -> VisitTurnAccess:
+        """Solo flush: comparte la transacción del request (commit en la API)."""
+        access = VisitTurnAccess(visit_id=visit_id, token=token)
+        self.session.add(access)
+        await self.session.flush()
+        return access
+
+    async def revoke_turn_access(self, visit_id: UUID, at: datetime) -> bool:
+        """Marca el enlace como liberado. Idempotente (no re-abre uno)."""
+        access = await self.get_turn_access_by_visit(visit_id)
+        if access is None or access.revoked_at is not None:
+            return False
+        access.revoked_at = at
+        self.session.add(access)
+        await self.session.flush()
+        return True
+
+    async def latest_call_for_visit(self, visit_id: UUID) -> TurnCall | None:
+        statement = (
+            select(TurnCall)
+            .where(TurnCall.visit_id == visit_id)
+            .order_by(TurnCall.called_at.desc(), TurnCall.id.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(statement)).scalar_one_or_none()

@@ -6,7 +6,8 @@ Opt-in por coordinación: `AreaTurnConfig` activa el módulo por área,
 `TurnCall` registra cada llamado para la pantalla pública.
 
 Tablas nuevas (`create_all`); nunca ALTER sobre `areas`/`visit`/`users`.
-Última mod: 2026-12-15 | Changes: turnos — config por área, puestos y llamados.
+Última mod: 2026-12-17 | Changes: turnos — config por área, puestos,
+llamados y enlace QR por visita (`VisitTurnAccess`).
 """
 
 from datetime import UTC, datetime
@@ -246,3 +247,66 @@ class TurnMeResponse(SQLModel):
     station: TurnMeStation | None = None
     current: TurnMeCurrent | None = None
     waiting_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Acceso público por QR (la persona ve su turno en el teléfono)
+# ---------------------------------------------------------------------------
+
+# Estados del turno visto desde el teléfono del portador.
+TURN_HOLDER_WAITING = "waiting"
+TURN_HOLDER_IN_SERVICE = "in_service"
+TURN_HOLDER_FINISHED = "finished"
+
+# Motivos de rechazo del enlace (HTTP 410 en la página pública).
+TURN_ACCESS_RELEASED = "released"  # la persona se retiró: número liberado
+TURN_ACCESS_EXPIRED = "expired"  # el enlace es de otro día (orden diario)
+
+
+class VisitTurnAccess(SQLModel, table=True):  # type: ignore
+    """Enlace secreto (QR) que vincula el turno de una visita a su portador.
+
+    Un token por visita (get-or-create) generado al registrar el ingreso; la
+    persona lo escanea y ve su turno en el teléfono. Se revoca al registrar
+    la salida y nunca se reutiliza (el orden se reinicia cada día con
+    `ticket_no`). Tabla nueva (`create_all`); nunca ALTER sobre `visit`.
+    """
+
+    __tablename__ = "visit_turn_access"
+
+    id: int | None = Field(default=None, primary_key=True)
+    visit_id: UUID = Field(foreign_key="visit.id", unique=True, index=True)
+    token: str = Field(max_length=64, unique=True, index=True)
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column=Column(UtcNaiveDateTime, nullable=False, default=datetime.utcnow),
+    )
+    revoked_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(UtcNaiveDateTime, nullable=True),
+    )
+
+
+class TurnAccessPublic(SQLModel):
+    """Enlace de turno para la taquilla: el QR se dibuja en el cliente."""
+
+    visit_id: UUID
+    ticket_no: str | None = None
+    token: str
+
+
+class TurnHolderPublic(SQLModel):
+    """Estado personal del turno en el teléfono del portador (sin JWT).
+
+    Solo expone ticket, área y estado: nunca cédula, RIF, nombre ni motivo.
+    """
+
+    area_id: int | None = None
+    area_name: str
+    ticket_no: str | None = None
+    state: str = TURN_HOLDER_WAITING
+    position: int | None = None  # personas delante (solo en espera)
+    waiting_count: int = 0
+    station_name: str | None = None
+    called_at: datetime | None = None
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

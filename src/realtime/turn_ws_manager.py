@@ -17,7 +17,9 @@ from fastapi import WebSocket
 from fastapi.encoders import jsonable_encoder
 
 HEARTBEAT_SECONDS = 25
-MAX_CONNECTIONS_PER_AREA = 24
+# Las pantallas (TV) y los teléfonos de los portadores comparten el canal
+# del área: el tope es por conexiones vivas, no por TV.
+MAX_CONNECTIONS_PER_AREA = 120
 
 
 @dataclass

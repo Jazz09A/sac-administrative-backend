@@ -3,10 +3,15 @@
 `next_turn` cierra la atención actual del funcionario y llama al próximo de la
 cola FIFO del área, reutilizando las transiciones auditadas de `VisitService`.
 El lock por área evita que dos puestos llamen al mismo ticket.
+
+`ensure_turn_access` emite el token secreto (QR) de una visita y `my_turn`
+arma el snapshot personal que ve el portador en su teléfono.
+Última mod: 2026-12-17 | Changes: turnos — acceso público por QR.
 """
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,10 +21,16 @@ from uuid import UUID
 from src.domain.repositories.turn_repository import TurnRepository
 from src.models.area import Area
 from src.models.turn import (
+    TURN_ACCESS_EXPIRED,
+    TURN_ACCESS_RELEASED,
+    TURN_HOLDER_FINISHED,
+    TURN_HOLDER_IN_SERVICE,
+    TURN_HOLDER_WAITING,
     AreaTurnConfig,
     TurnCall,
     TurnCallDisplay,
     TurnDisplayPublic,
+    TurnHolderPublic,
     TurnMeCurrent,
     TurnMeResponse,
     TurnMeStation,
@@ -28,9 +39,10 @@ from src.models.turn import (
     TurnStationCreate,
     TurnStationUpdate,
     TurnWaitingItem,
+    VisitTurnAccess,
     short_name,
 )
-from src.models.visit import Visit, VisitClose, VisitStatus
+from src.models.visit import VENEZUELA_TZ, Visit, VisitClose, VisitStatus
 from src.services.visit_service import VisitFlowError, VisitService
 
 RECENT_LIMIT = 6
@@ -67,6 +79,20 @@ class TurnIntakeRequired(TurnFlowError):
         self.missing_name = missing_name
         self.missing_reason = missing_reason
         self.contributor_name = contributor_name
+
+
+class TurnAccessError(TurnFlowError):
+    """Enlace de turno (QR) inválido o no disponible.
+
+    Lleva el `http_status` que debe responder la página pública:
+    404 (no existe), 410 `released` (la persona se retiró y el número se
+    liberó) o 410 `expired` (el enlace es de un día anterior; el orden se
+    reinicia cada día).
+    """
+
+    def __init__(self, message: str, *, code: str, http_status: int) -> None:
+        super().__init__(message, code=code)
+        self.http_status = http_status
 
 
 @dataclass
@@ -403,4 +429,104 @@ class TurnService:
             recent=recent,
             waiting=waiting,
             waiting_count=len(waiting),
+        )
+
+    # -- acceso público (QR) ------------------------------------------------
+    async def ensure_turn_access(self, visit: Visit) -> VisitTurnAccess:
+        """Get-or-create del token secreto de la visita (para el QR).
+
+        La taquilla lo pide al registrar el ingreso. Un enlace ya liberado
+        (la persona se retiró) no se re-emite: el número no se reutiliza.
+        """
+        existing = await self.store.get_turn_access_by_visit(visit.id)
+        if existing is not None:
+            if existing.revoked_at is not None:
+                raise TurnAccessError(
+                    "El turno de esta visita ya fue liberado; no se puede reemitir",
+                    code="access_revoked",
+                    http_status=409,
+                )
+            return existing
+        return await self.store.create_turn_access(visit.id, secrets.token_urlsafe(32))
+
+    async def my_turn(
+        self,
+        token: str,
+        *,
+        area_resolver: Callable[[str], Awaitable[Area | None]] | None = None,
+    ) -> TurnHolderPublic:
+        """Snapshot personal del turno para el teléfono del portador.
+
+        Solo ticket, área, estado y posición en la cola: nunca cédula, RIF,
+        nombre ni motivo (mismo criterio sanitizado que la pantalla pública).
+        """
+        access = await self.store.get_turn_access(token)
+        if access is None:
+            raise TurnAccessError(
+                "Turno no encontrado", code="not_found", http_status=404
+            )
+        visit = await self.visit_service.visit_repo.get(access.visit_id)
+        if visit is None or visit.deleted_at is not None:
+            raise TurnAccessError(
+                "Turno no encontrado", code="not_found", http_status=404
+            )
+        # Retiró: el número se libera y el enlace deja de funcionar.
+        if access.revoked_at is not None or visit.exit_at is not None:
+            raise TurnAccessError(
+                "Turno finalizado: su número fue liberado",
+                code=TURN_ACCESS_RELEASED,
+                http_status=410,
+            )
+        # El orden se reinicia cada día: el enlace de ayer ya no sirve.
+        today = datetime.now(VENEZUELA_TZ).date()
+        if visit.entry_date is not None and visit.entry_date != today:
+            raise TurnAccessError(
+                "Este turno pertenece a un día anterior",
+                code=TURN_ACCESS_EXPIRED,
+                http_status=410,
+            )
+
+        area_name = (visit.department or "").strip()
+        area: Area | None = None
+        if area_resolver is not None and area_name:
+            area = await area_resolver(area_name)
+
+        status = _visit_status(visit)
+        state = TURN_HOLDER_WAITING
+        position: int | None = None
+        waiting_count = 0
+        station_name: str | None = None
+        called_at: datetime | None = None
+
+        if status == VisitStatus.ESPERA.value and area_name:
+            queue = await self.visit_service.list_queue(department=area_name)
+            waiting = [
+                item
+                for item in queue
+                if _visit_status(item) == VisitStatus.ESPERA.value
+            ]
+            waiting_count = len(waiting)
+            for index, item in enumerate(waiting):
+                if item.id == visit.id:
+                    position = index
+                    break
+        elif status == VisitStatus.EN_ATENCION.value:
+            state = TURN_HOLDER_IN_SERVICE
+            call = await self.store.latest_call_for_visit(visit.id)
+            if call is not None:
+                called_at = call.called_at
+                station = await self.store.get_station(call.station_id)
+                station_name = station.name if station is not None else None
+        else:
+            state = TURN_HOLDER_FINISHED
+
+        return TurnHolderPublic(
+            area_id=area.id if area is not None and area.id is not None else None,
+            area_name=area.name if area is not None else area_name,
+            ticket_no=visit.ticket_no,
+            state=state,
+            position=position,
+            waiting_count=waiting_count,
+            station_name=station_name,
+            called_at=called_at,
         )

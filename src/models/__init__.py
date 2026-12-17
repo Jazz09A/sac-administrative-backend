@@ -13,5 +13,6 @@ from .turn import (
     TurnCallDisplay,
     TurnDisplayPublic,
     TurnStation,
+    VisitTurnAccess,
 )
 from .user import User, UserCreate, UserLogin, UserPublic, UserUpdate

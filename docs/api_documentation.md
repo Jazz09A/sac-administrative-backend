@@ -309,6 +309,26 @@ waiting_count, generated_at}`. `404` si el área no existe, está inactiva o
 no tiene turnos activos. Solo expone ticket, nombre abreviado y puesto —
 **nunca** cédula, RIF ni motivo.
 
+### POST `/api/v1/turns/visits/{visit_id}/access` (operador)
+
+Enlace de turno por QR (get-or-create): `{visit_id, ticket_no, token}`. La
+taquilla lo pide al registrar el ingreso y dibuja el QR con
+`{FRONTEND}/turno/{token}`; con ese enlace la persona ve su turno en el
+teléfono. `404` si la visita no existe; `409 {code: access_revoked}` si el
+turno ya se liberó (no se re-emite: el número no se reutiliza).
+
+### GET `/api/v1/turns/public/{token}` (**público**, sin JWT)
+
+Estado del turno en el teléfono del portador: `{area_id | null, area_name,
+ticket_no, state: waiting | in_service | finished, position | null,
+waiting_count, station_name | null, called_at, generated_at}`. `position`
+son las personas delante en la cola (solo en `waiting`).
+
+Errores: `404 {code: not_found}`; `410 {code: released}` cuando la persona
+se registró la salida (número liberado); `410 {code: expired}` cuando el
+enlace es de un día anterior (el orden se reinicia cada día). Solo expone
+ticket, área y estado — **nunca** cédula, RIF, nombre ni motivo.
+
 ---
 
 ## Biometrics (operador)
