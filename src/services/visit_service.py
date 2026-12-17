@@ -120,13 +120,22 @@ def resolve_queue_department(
     *,
     user_area_name: str | None,
     requested: str | None,
+    preview: str | None = None,
 ) -> str | None:
     """Área efectiva de la cola.
 
-    Si el funcionario tiene área adscrita, esa **manda** y el `department`
-    del cliente se ignora: nadie puede abrir la cola de un área ajena.
-    Sin adscripción (admin/manager) se respeta lo que pida el cliente.
+    Precedencia:
+
+    1. `preview`: la vista previa de la barra DEV. La consola la manda por
+       header (`x-dev-preview-area`) y el backend **solo la escucha en
+       entornos locales** (`src/core/dev_preview.py`). Sirve para ver los
+       datos de cualquier coordinación sin re-adscribir al usuario.
+    2. El área adscrita del funcionario: esa **manda** y el `department`
+       del cliente se ignora: nadie puede abrir la cola de un área ajena.
+    3. Sin adscripción (admin/manager) se respeta lo que pida el cliente.
     """
+    if preview is not None and preview.strip():
+        return preview.strip()
     if user_area_name is not None and user_area_name.strip():
         return user_area_name.strip()
     return requested
@@ -248,6 +257,7 @@ class VisitService:
         cedula: str | None = None,
         status: str | None = None,
         fiscal_id: int | None = None,
+        department: str | None = None,
         entry_date: date | None = None,
         open_only: bool = False,
         skip: int = 0,
@@ -265,6 +275,7 @@ class VisitService:
             rif=rif,
             status=status,
             fiscal_id=fiscal_id,
+            department=department,
             entry_date=entry_date,
             open_only=open_only,
             skip=skip,
@@ -793,8 +804,14 @@ class VisitService:
             "handoffs": handoffs,
         }
 
-    async def day_metrics(self, target_date: date) -> VisitDayMetrics:
+    async def day_metrics(
+        self, target_date: date, *, department: str | None = None
+    ) -> VisitDayMetrics:
         visits = await self.visit_repo.list_by_entry_date(target_date)
+        if department is not None:
+            # Filtro en memoria: la vista previa de área es un recurso de
+            # desarrollo y el volumen de un día no justifica tocar el repo.
+            visits = [v for v in visits if (v.department or "") == department]
         waiting = 0
         in_service = 0
         closed = 0
@@ -837,7 +854,9 @@ class VisitService:
                     attentions.append(metrics["attention_seconds"])
         else:
             rows = await self.passage_repo.list_by_entry_date(target_date)
-            for passage, _visit in rows:
+            for passage, visit in rows:
+                if department is not None and (visit.department or "") != department:
+                    continue
                 wait, attention = self._passage_durations(passage)
                 if wait is not None:
                     waits.append(wait)
@@ -1138,6 +1157,7 @@ class VisitService:
         *,
         date_from: date | None = None,
         date_to: date | None = None,
+        department: str | None = None,
     ) -> list[OfficerReportItem]:
         """Quién atendió cuántas personas y en cuánto tiempo.
 
@@ -1157,6 +1177,8 @@ class VisitService:
 
             stats_legacy: dict[str, dict[str, Any]] = {}
             for transition, visit in last_call.values():
+                if department is not None and (visit.department or "") != department:
+                    continue
                 actor_id = transition.actor_person_id
                 entry = stats_legacy.setdefault(
                     actor_id,
@@ -1201,7 +1223,9 @@ class VisitService:
         )
 
         stats: dict[str, dict[str, Any]] = {}
-        for passage, _visit in rows:
+        for passage, visit in rows:
+            if department is not None and (visit.department or "") != department:
+                continue
             actor_id = (passage.called_by_person_id or "").strip()
             if not actor_id:
                 continue

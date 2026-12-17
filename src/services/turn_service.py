@@ -167,11 +167,16 @@ class TurnService:
         officer_user_id: UUID | None,
         person_id: str,
         user_area: Area | None,
+        preview_area_id: int | None = None,
     ) -> TurnMeResponse:
         if officer_user_id is None:
             return TurnMeResponse()
         station = await self.store.get_station_by_officer(officer_user_id)
         if station is None or not station.active:
+            return TurnMeResponse()
+        if preview_area_id is not None and station.area_id != preview_area_id:
+            # Vista previa DEV: en esa coordinación este funcionario no tiene
+            # puesto, así que no hay controles de turno que mostrar.
             return TurnMeResponse()
         area_id = station.area_id
         config = await self.store.get_config(area_id)

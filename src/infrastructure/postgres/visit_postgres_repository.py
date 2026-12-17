@@ -121,6 +121,7 @@ class PostgresVisitRepository(VisitRepository):
         rif: str | None = None,
         status: str | None = None,
         fiscal_id: int | None = None,
+        department: str | None = None,
         entry_date: date | None = None,
         open_only: bool = False,
         skip: int = 0,
@@ -131,6 +132,8 @@ class PostgresVisitRepository(VisitRepository):
             statement = statement.where(Visit.contributor_id == contributor_id)
         if fiscal_id:
             statement = statement.where(Visit.fiscal_id == fiscal_id)
+        if department:
+            statement = statement.where(Visit.department == department)
         if rif:
             statement = statement.join(Contributor).where(Contributor.rif.ilike(f"%{rif}%"))
         if status:

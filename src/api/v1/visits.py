@@ -8,7 +8,17 @@ from typing import Annotated
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +26,7 @@ from sqlmodel import select
 
 from src.core.config import Settings, get_settings
 from src.core.database import get_db
+from src.core.dev_preview import dev_preview_area
 from src.core.security import CurrentUser, get_current_user, require_admin, require_operator
 from src.crud.areas import get_area_by_name, get_user_area_by_person_id
 from src.infrastructure.postgres.contributor_postgres_repository import (
@@ -143,6 +154,26 @@ def _visit_service(
         audit_repo=PostgresVisitAuditRepository(db) if with_audit else None,
         passage_repo=PostgresVisitPassageRepository(db),
         handoff_repo=PostgresVisitHandoffRepository(db),
+    )
+
+
+async def _effective_department(
+    request: Request,
+    db: AsyncSession,
+    current_user: CurrentUser,
+    requested: str | None,
+) -> str | None:
+    """Área efectiva para filtrar: vista previa DEV > adscripción > lo pedido.
+
+    `resolve_queue_department` es el único punto de decisión; aquí solo se
+    reúnen las tres fuentes. La vista previa solo existe en local
+    (`src/core/dev_preview.py`), en el resto de entornos es siempre `None`.
+    """
+    area = await get_user_area_by_person_id(db, current_user.person_id)
+    return resolve_queue_department(
+        user_area_name=area.name if area is not None else None,
+        requested=requested,
+        preview=dev_preview_area(request),
     )
 
 
@@ -373,6 +404,7 @@ async def register_ingreso(
 
 @router.get("/", response_model=list[VisitPublic | VisitWithPhotosPublic])
 async def list_visits(
+    request: Request,
     contributor_id: int | None = None,
     cedula: str | None = None,
     rif: str | None = None,
@@ -389,12 +421,19 @@ async def list_visits(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> list[VisitPublic | VisitWithPhotosPublic]:
-    """Búsqueda historial. open=true lista sin exit_at y no aplica default de hoy."""
+    """Búsqueda historial. open=true lista sin exit_at y no aplica default de hoy.
+
+    Este listado **no** aplica la adscripción del funcionario (es búsqueda
+    administrativa). La vista previa DEV sí lo hace, solo en local.
+    """
     entry_date = resolve_visit_list_entry_date(
         entry_date=entry_date,
         open_only=open,
         today=_venezuela_today(),
     )
+
+    # Adscripción real: fuera. Vista previa DEV: sí (solo en local).
+    effective_department = dev_preview_area(request)
 
     service = _visit_service(db)
     visits = await service.list(
@@ -403,6 +442,7 @@ async def list_visits(
         rif=rif,
         status=status,
         fiscal_id=fiscal_id,
+        department=effective_department,
         entry_date=entry_date,
         open_only=open,
         skip=skip,
@@ -430,6 +470,7 @@ async def list_visits(
 
 @router.get("/history", response_model=VisitHistoryReportResponse)
 async def list_visit_history(
+    request: Request,
     rif: str | None = None,
     contribuyente: str | None = None,
     registro: str | None = None,
@@ -441,18 +482,24 @@ async def list_visit_history(
     limit: int = 100,
     db: AsyncSession = Depends(get_db)
 ) -> VisitHistoryReportResponse:
-    """Historial con columnas para reporte administrativo. Muestra todas las visitas por defecto."""
+    """Historial con columnas para reporte administrativo. Muestra todas las visitas por defecto.
+
+    No aplica adscripción: es una búsqueda administrativa. La vista previa
+    DEV sí la filtra, solo en local.
+    """
     if fecha_desde is None and fecha_hasta is None:
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
+
+    effective_department = dev_preview_area(request) or departamento
 
     service = _visit_service(db)
     rows = await service.history(
         rif=rif,
         contributor_name=contribuyente,
         file_number=registro,
-        department=departamento,
+        department=effective_department,
         date_from=fecha_desde,
         date_to=fecha_hasta,
         status_list=None if incluir_finalizados else [VisitStatus.ESPERA, VisitStatus.ATENDIDO],
@@ -463,7 +510,7 @@ async def list_visit_history(
         rif=rif,
         contributor_name=contribuyente,
         file_number=registro,
-        department=departamento,
+        department=effective_department,
         date_from=fecha_desde,
         date_to=fecha_hasta,
         status_list=None if incluir_finalizados else [VisitStatus.ESPERA, VisitStatus.ATENDIDO],
@@ -474,6 +521,7 @@ async def list_visit_history(
 
 @router.get("/queue", response_model=list[VisitPublic])
 async def list_visit_queue(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     department: str | None = None,
@@ -482,13 +530,12 @@ async def list_visit_queue(
 
     Si el funcionario tiene un área adscrita, el servidor la impone y
     **ignora cualquier `department` del cliente**: nadie puede abrir la
-    cola de un área ajena.
+    cola de un área ajena. En local, la vista previa de la barra DEV manda
+    sobre ambas.
     """
     service = _visit_service(db)
-    area = await get_user_area_by_person_id(db, current_user.person_id)
-    effective_department = resolve_queue_department(
-        user_area_name=area.name if area is not None else None,
-        requested=department,
+    effective_department = await _effective_department(
+        request, db, current_user, department
     )
     visits = await service.list_queue(department=effective_department)
     passages = (
@@ -511,6 +558,7 @@ async def list_visit_queue(
 
 @router.get("/board", response_model=list[VisitPublic])
 async def list_visit_board(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     department: str | None = None,
@@ -519,13 +567,12 @@ async def list_visit_board(
     """Tablero Kanban del día: los 6 estados operativos.
 
     Mismo contrato de área que `/queue`: el área adscrita del funcionario
-    la impone el servidor. `finalizado` se limita al día solicitado.
+    la impone el servidor (y en local la vista previa de la barra DEV manda
+    sobre ambas). `finalizado` se limita al día solicitado.
     """
     service = _visit_service(db)
-    area = await get_user_area_by_person_id(db, current_user.person_id)
-    effective_department = resolve_queue_department(
-        user_area_name=area.name if area is not None else None,
-        requested=department,
+    effective_department = await _effective_department(
+        request, db, current_user, department
     )
     if entry_date is None:
         entry_date = _venezuela_today()
@@ -554,17 +601,22 @@ async def list_visit_board(
 
 @router.get("/metrics", response_model=VisitDayMetrics)
 async def visit_day_metrics(
+    request: Request,
     db: DbSession,
     target_date: date | None = None,
 ) -> VisitDayMetrics:
+    """Métricas del día. Sin adscripción: la vista previa DEV la filtra en local."""
     if target_date is None:
         target_date = _venezuela_today()
     service = _visit_service(db)
-    return await service.day_metrics(target_date)
+    return await service.day_metrics(
+        target_date, department=dev_preview_area(request)
+    )
 
 
 @router.get("/reports/areas", response_model=AreaReportResponse)
 async def areas_report(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     fecha_desde: date | None = None,
@@ -580,10 +632,8 @@ async def areas_report(
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
-    area = await get_user_area_by_person_id(db, current_user.person_id)
-    effective_department = resolve_queue_department(
-        user_area_name=area.name if area is not None else None,
-        requested=departamento,
+    effective_department = await _effective_department(
+        request, db, current_user, departamento
     )
     service = _visit_service(db, with_audit=True)
     try:
@@ -603,6 +653,7 @@ async def areas_report(
 
 @router.get("/reports/officers", response_model=OfficerReportResponse)
 async def officers_report(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     fecha_desde: date | None = None,
@@ -611,6 +662,7 @@ async def officers_report(
     """Reporte por funcionario: cuántas personas atendió y sus tiempos.
 
     Quien llamó atiende: el actor se deriva de la auditoría de transiciones.
+    No aplica adscripción; la vista previa DEV la filtra en local.
     """
     if fecha_desde is None and fecha_hasta is None:
         today_ve = _venezuela_today()
@@ -619,7 +671,9 @@ async def officers_report(
     service = _visit_service(db, with_audit=True)
     try:
         items = await service.report_officers(
-            date_from=fecha_desde, date_to=fecha_hasta
+            date_from=fecha_desde,
+            date_to=fecha_hasta,
+            department=dev_preview_area(request),
         )
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
@@ -628,6 +682,7 @@ async def officers_report(
 
 @router.get("/reports/reversals", response_model=ReversalReportResponse)
 async def reversals_report(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     fecha_desde: date | None = None,
@@ -639,10 +694,8 @@ async def reversals_report(
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
-    area = await get_user_area_by_person_id(db, current_user.person_id)
-    effective_department = resolve_queue_department(
-        user_area_name=area.name if area is not None else None,
-        requested=departamento,
+    effective_department = await _effective_department(
+        request, db, current_user, departamento
     )
     service = _visit_service(db, with_audit=True)
     try:
@@ -663,6 +716,7 @@ async def reversals_report(
 
 @router.get("/reports/derivations", response_model=DerivationReportResponse)
 async def derivations_report(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     fecha_desde: date | None = None,
@@ -674,10 +728,8 @@ async def derivations_report(
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
-    area = await get_user_area_by_person_id(db, current_user.person_id)
-    effective_department = resolve_queue_department(
-        user_area_name=area.name if area is not None else None,
-        requested=departamento,
+    effective_department = await _effective_department(
+        request, db, current_user, departamento
     )
     service = _visit_service(db, with_audit=True)
     try:
@@ -698,6 +750,7 @@ async def derivations_report(
 
 @router.get("/live/active", response_model=ActiveAttentionResponse)
 async def live_active_attention(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
     departamento: str | None = None,
@@ -706,10 +759,8 @@ async def live_active_attention(
 
     Panel de gerencia: sin datos sensibles, solo nombres y área.
     """
-    area = await get_user_area_by_person_id(db, current_user.person_id)
-    effective_department = resolve_queue_department(
-        user_area_name=area.name if area is not None else None,
-        requested=departamento,
+    effective_department = await _effective_department(
+        request, db, current_user, departamento
     )
     service = _visit_service(db, with_audit=True)
     try:

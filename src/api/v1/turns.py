@@ -7,11 +7,12 @@ API Turnos: config por área y puestos (admin), 'siguiente'/'repetir'
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_db
+from src.core.dev_preview import dev_preview_area
 from src.core.security import CurrentUser, get_current_user, require_admin, require_operator
 from src.crud import areas as areas_crud
 from src.crud import users as users_crud
@@ -70,12 +71,36 @@ async def _get_officer_user(
     return user, person_id, full_name
 
 
+async def _preview_area(db: AsyncSession, request: Request):
+    """Coordinación elegida en la barra DEV, o `None`.
+
+    Solo la devuelve en entornos locales y solo si el nombre existe y está
+    activa; en cualquier otro caso el módulo de turnos se comporta igual
+    que siempre.
+    """
+    name = dev_preview_area(request)
+    if name is None:
+        return None
+    try:
+        return await areas_crud.get_area_by_name(db, name)
+    except SQLAlchemyError:
+        return None
+
+
 async def _resolve_station(
-    db: AsyncSession, user: User | None
+    db: AsyncSession, user: User | None, *, preview_area_id: int | None = None
 ):
     if user is None:
         return None
-    return await _store(db).get_station_by_officer(user.id)
+    station = await _store(db).get_station_by_officer(user.id)
+    if station is None:
+        return None
+    # Vista previa DEV: en esa coordinación solo se opera si el funcionario
+    # tiene puesto propio. Si no lo tiene, no hay controles (mismo 409 que
+    # en producción cuando no hay puesto asignado).
+    if preview_area_id is not None and station.area_id != preview_area_id:
+        return None
+    return station
 
 
 def _map_turn_error(exc: TurnFlowError) -> HTTPException:
@@ -304,6 +329,7 @@ async def deactivate_area_station(
 
 @router.get("/me", response_model=TurnMeResponse)
 async def my_turn_state(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> TurnMeResponse:
@@ -314,23 +340,32 @@ async def my_turn_state(
         user_area = await areas_crud.get_user_area_by_person_id(db, person_id)
     except SQLAlchemyError:
         user_area = None
+    # Vista previa DEV: el puesto que se informa es el de esa coordinación.
+    preview = await _preview_area(db, request)
+    if preview is not None:
+        user_area = preview
     service = _turn_service(db)
     return await service.officer_state(
         officer_user_id=user.id if user else None,
         person_id=person_id,
         user_area=user_area,
+        preview_area_id=preview.id if preview is not None else None,
     )
 
 
 @router.post("/next", response_model=TurnNextResponse)
 async def call_next_turn(
+    request: Request,
     db: DbSession,
     body: TurnNextIn | None = None,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> TurnNextResponse:
     """Botón Siguiente: cierra la atención actual y llama al próximo en espera."""
     user, person_id, full_name = await _get_officer_user(db, current_user)
-    station = await _resolve_station(db, user)
+    preview = await _preview_area(db, request)
+    station = await _resolve_station(
+        db, user, preview_area_id=preview.id if preview is not None else None
+    )
     if station is None or not station.active:
         raise HTTPException(
             status_code=409, detail="No tienes un puesto activo asignado en un área con turnos"
@@ -372,12 +407,16 @@ async def call_next_turn(
 
 @router.post("/recall", response_model=TurnCallDisplay)
 async def recall_turn(
+    request: Request,
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> TurnCallDisplay:
     """Re-anuncia el turno en atención del puesto (sin avanzar la cola)."""
     user, person_id, full_name = await _get_officer_user(db, current_user)
-    station = await _resolve_station(db, user)
+    preview = await _preview_area(db, request)
+    station = await _resolve_station(
+        db, user, preview_area_id=preview.id if preview is not None else None
+    )
     if station is None or not station.active:
         raise HTTPException(
             status_code=409, detail="No tienes un puesto activo asignado en un área con turnos"

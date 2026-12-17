@@ -20,8 +20,17 @@ except ZoneInfoNotFoundError:
     VENEZUELA_TZ = timezone(timedelta(hours=-4))
 
 
-async def get_advanced_dashboard(session: AsyncSession, target_date: Optional[date] = None) -> Dict[str, Any]:
-    """Dashboard completo requerido."""
+async def get_advanced_dashboard(
+    session: AsyncSession,
+    target_date: Optional[date] = None,
+    department: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Dashboard completo requerido.
+
+    `department` acota las métricas a una coordinación. Solo lo pasa la
+    vista previa de la barra DEV (entornos locales); sin él el dashboard
+    sigue agregando todas las áreas, como siempre.
+    """
     if target_date is None:
         target_date = datetime.now(VENEZUELA_TZ).date()
     
@@ -30,6 +39,9 @@ async def get_advanced_dashboard(session: AsyncSession, target_date: Optional[da
     # Base queries
     today_filter = (Visit.entry_date == target_date, Visit.deleted_at.is_(None))
     yesterday_filter = (Visit.entry_date == yesterday, Visit.deleted_at.is_(None))
+    if department is not None:
+        today_filter = (*today_filter, Visit.department == department)
+        yesterday_filter = (*yesterday_filter, Visit.department == department)
     
     # 1. Visitas en curso (aún en sede, sin salida)
     en_curso = select(func.count()).where(

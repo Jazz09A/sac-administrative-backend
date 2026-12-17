@@ -186,6 +186,7 @@ class InMemoryVisitRepository:
         rif: str | None = None,
         status: str | None = None,
         fiscal_id: int | None = None,
+        department: str | None = None,
         entry_date: date | None = None,
         open_only: bool = False,
         skip: int = 0,
@@ -196,6 +197,8 @@ class InMemoryVisitRepository:
             items = [visit for visit in items if visit.contributor_id == contributor_id]
         if fiscal_id is not None:
             items = [visit for visit in items if visit.fiscal_id == fiscal_id]
+        if department is not None:
+            items = [visit for visit in items if (visit.department or "") == department]
         if status is not None:
             items = [visit for visit in items if visit.status == status]
         if entry_date is not None:

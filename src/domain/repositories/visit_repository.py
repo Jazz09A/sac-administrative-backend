@@ -21,6 +21,7 @@ class VisitRepository(Protocol):
         rif: str | None = None,
         status: str | None = None,
         fiscal_id: int | None = None,
+        department: str | None = None,
         entry_date: date | None = None,
         open_only: bool = False,
         skip: int = 0,

@@ -1,6 +1,6 @@
 """
 WS de visitas: conexión autenticada con scope por área + snapshot inicial.
-Última mod: 2026-11-11 | Changes: F3.5 — scopes, board.snapshot, heartbeat.
+Última mod: 2026-12-16 | Changes: scope por vista previa DEV (local).
 """
 
 from typing import Annotated, Any
@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from src.core.config import Settings, get_settings
 from src.core.database import AsyncSessionLocal
+from src.core.dev_preview import dev_preview_area_from_query
 from src.core.security import OPERATOR_ROLES, CurrentUser, get_current_user, verify_token
 from src.crud.areas import get_user_area_by_person_id
 from src.infrastructure.postgres.visit_postgres_repository import PostgresVisitRepository
@@ -72,13 +73,16 @@ async def visits_dashboard_websocket(websocket: WebSocket) -> None:
         return
 
     # Scope: officer solo recibe su área adscrita; admin/manager, todo.
-    department: str | None = None
-    try:
-        async with AsyncSessionLocal() as session:
-            area = await get_user_area_by_person_id(session, user.person_id)
-        department = area.name if area is not None else None
-    except Exception:
-        department = None
+    # En local la barra DEV puede forzar otra coordinación: el navegador no
+    # puede mandar headers en un WebSocket, así que llega por query param.
+    department: str | None = dev_preview_area_from_query(websocket)
+    if department is None:
+        try:
+            async with AsyncSessionLocal() as session:
+                area = await get_user_area_by_person_id(session, user.person_id)
+            department = area.name if area is not None else None
+        except Exception:
+            department = None
 
     scope = ConnectionScope(person_id=user.person_id, department=department)
     await visit_ws_manager.connect(websocket, scope)
