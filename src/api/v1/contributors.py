@@ -10,7 +10,7 @@ from src.core.database import get_db
 from src.core.security import require_operator
 from src.crud.contributors import (
     get_contributors, get_contributor, create_contributor, update_contributor,
-    get_contributor_by_rif
+    get_contributor_by_rif, get_contributor_by_cedula
 )
 from src.models.contributor import (
     ContributorPublic, ContributorCreate, ContributorUpdate, ContributorSearchResponse
@@ -59,6 +59,16 @@ async def search_contributor_by_rif(
         response_data["last_reason"] = last_visit.reason
         
     return ContributorSearchResponse.model_validate(response_data)
+
+@router.get("/search/cedula/{cedula}", response_model=ContributorPublic)
+async def search_contributor_by_cedula(
+    cedula: str, db: AsyncSession = Depends(get_db)
+) -> ContributorPublic:
+    """Busca un contribuyente por su cédula. Retorna 404 si no existe."""
+    contributor = await get_contributor_by_cedula(db, cedula)
+    if not contributor:
+        raise HTTPException(status_code=404, detail="Contribuyente no encontrado")
+    return contributor
 
 @router.get("/{contributor_id}", response_model=ContributorPublic)
 async def read_contributor(

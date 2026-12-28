@@ -310,7 +310,7 @@ async def fiscal_visits_report(
 async def register_ingreso(
     contributor_cedula: str = Form(...),
     department: str = Form(...),
-    photo: UploadFile = File(...),
+    photo: UploadFile | None = File(None),
     contributor_rif: str | None = Form(None),
     contributor_name: str | None = Form(None),
     fiscal_id: str | None = Form(None),
@@ -323,11 +323,10 @@ async def register_ingreso(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> VisitWithPhotosPublic:
-    """Registro nuevo ingreso (cédula + foto + departamento; imagen obligatoria)."""
-    if not photo.filename:
-        raise HTTPException(status_code=400, detail="La imagen es obligatoria")
+    """Registro nuevo ingreso (cédula + departamento; la foto es opcional)."""
+    has_photo = photo is not None and bool(photo.filename)
 
-    bucket_name = _resolve_photo_bucket(settings)
+    bucket_name = _resolve_photo_bucket(settings) if has_photo else None
 
     visit_in = VisitCreate(
         contributor_cedula=contributor_cedula,
@@ -344,31 +343,38 @@ async def register_ingreso(
     )
 
     service = _visit_service(db)
-    storage_repo = create_file_storage_repository(settings)
-    photo_service = PhotoService(
-        photo_repo=PostgresPhotoRepository(db),
-        storage_repo=storage_repo,
+    created_photo = None
+    photo_url = None
+    storage_repo = create_file_storage_repository(settings) if has_photo else None
+    photo_service = (
+        PhotoService(
+            photo_repo=PostgresPhotoRepository(db),
+            storage_repo=storage_repo,
+        )
+        if storage_repo is not None
+        else None
     )
 
     try:
         visit = await service.create(visit_in)
-        file_data = await photo.read()
-        created_photo = await photo_service.upload_visit_photo(
-            visit_id=visit.id,
-            file_data=file_data,
-            filename=photo.filename,
-            content_type=photo.content_type or "",
-            bucket_name=bucket_name,
-        )
-        photo_url = storage_repo.get_public_url(created_photo.object_key)
-        visit.signature_image_url = photo_url
-        db.add(visit)
-        await db.flush()
-        # Recargar con relaciones para evitar MissingGreenlet al serializar
-        refreshed_visit = await service.get(visit.id)
-        if not refreshed_visit:
-            raise HTTPException(status_code=404, detail="Visita no encontrada tras actualizar firma")
-        visit = refreshed_visit
+        if has_photo:
+            file_data = await photo.read()
+            created_photo = await photo_service.upload_visit_photo(
+                visit_id=visit.id,
+                file_data=file_data,
+                filename=photo.filename,
+                content_type=photo.content_type or "",
+                bucket_name=bucket_name,
+            )
+            photo_url = storage_repo.get_public_url(created_photo.object_key)
+            visit.signature_image_url = photo_url
+            db.add(visit)
+            await db.flush()
+            # Recargar con relaciones para evitar MissingGreenlet al serializar
+            refreshed_visit = await service.get(visit.id)
+            if not refreshed_visit:
+                raise HTTPException(status_code=404, detail="Visita no encontrada tras actualizar firma")
+            visit = refreshed_visit
     except ContributorRifConflict as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except IntegrityError as exc:
@@ -386,16 +392,20 @@ async def register_ingreso(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
-        await photo.close()
+        if photo is not None:
+            await photo.close()
 
-    photo_public = PhotoPublic.model_validate(created_photo)
-    photo_public.photo_url = photo_url
+    photos_public = []
+    if created_photo is not None:
+        photo_public = PhotoPublic.model_validate(created_photo)
+        photo_public.photo_url = photo_url
+        photos_public = [photo_public]
 
     response = VisitWithPhotosPublic.model_validate(
         visit,
         update={
             **_visit_names_update(visit),
-            "photos": [photo_public],
+            "photos": photos_public,
         },
     )
     await _safe_commit(db)
