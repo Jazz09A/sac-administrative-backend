@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import Column, UniqueConstraint
+from sqlalchemy import Column, Index, UniqueConstraint, text
 from sqlmodel import Field, SQLModel
 
 from src.core.datetime_type import UtcNaiveDateTime
@@ -31,6 +31,14 @@ class VisitPassage(SQLModel, table=True):  # type: ignore
     __tablename__ = "visit_passages"
     __table_args__ = (
         UniqueConstraint("visit_id", "sequence", name="uq_visit_passages_visit_sequence"),
+        # Un solo tramo abierto por visita: la base impide dos derivaciones
+        # simultáneas aunque dos requests lean el mismo estado.
+        Index(
+            "ux_visit_passages_one_open",
+            "visit_id",
+            unique=True,
+            postgresql_where=text("ended_at IS NULL"),
+        ),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)

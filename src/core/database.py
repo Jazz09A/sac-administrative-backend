@@ -29,20 +29,10 @@ engine = create_async_engine(settings.DATABASE_URL, echo=settings.is_local)
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 async def init_db():
-    """Crea tables (dev only) y usuario admin inicial."""
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
-        await conn.execute(
-            text("CREATE UNIQUE INDEX IF NOT EXISTS ix_visit_ticket_no ON visit (ticket_no)")
-        )
-        # Un solo tramo abierto por visita: la base impide dos derivaciones
-        # simultáneas aunque dos requests lean el mismo estado.
-        await conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS ux_visit_passages_one_open "
-                "ON visit_passages (visit_id) WHERE ended_at IS NULL"
-            )
-        )
+    """Aplica migraciones Alembic pendientes y crea el usuario admin inicial."""
+    from .migrations import run_migrations
+
+    await run_migrations(engine)
 
     # Histórico: cada visita anterior a las derivaciones necesita su tramo
     # inicial para que los reportes por área no salgan vacíos.

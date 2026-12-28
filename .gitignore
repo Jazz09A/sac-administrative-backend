@@ -16,10 +16,11 @@ sac-administrative-backend.env
 *.env
 !.env.example
 
-alembic/
 tools/
 
 data/storage/
+backups/
+.uvicorn-*.log
 __pycache__/
 .venv/
 .pytest_cache/

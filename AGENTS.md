@@ -6,17 +6,20 @@
 
 - **uv only**: `uv add/rm/sync`.
 - Entrypoint: `main.py` (`uv run uvicorn main:app --reload`). No existe `src/main.py`.
-- Schema: `init_db()` hace `create_all`. **No ALTER.** `alembic/` está gitignored: no asumir migraciones versionadas en git.
+- Schema: migraciones versionadas con Alembic (`alembic/versions/`). Al arrancar, `init_db()` corre `upgrade head`; si la BD ya tenía tablas sin `alembic_version`, la marca con `stamp 0001_initial` antes de migrar. Nueva migración: `uv run alembic revision --autogenerate -m "descripción"` (revisar el script generado) y actualizar `src/models/` en el mismo cambio. No usar `create_all` en runtime.
 - Storage default: `STORAGE_PROVIDER=local`. No reintroducir S3/Supabase como requisito.
 - JWT siempre en routers con `require_operator` / `require_admin`. `REQUIRE_AUTH` en config no se lee en Depends.
 - Taquilla nueva: `/call` + `/intake` + `/close`. Close exige nombre y motivo. No usar `/attend`.
 - Alta de visita: contribuyente por **cédula**. `rif`/`name`/`reason` nullable; unique RIF permite NULL. `create_all` no ALTER.
-- Tests: `uv run pytest`. No instalar deps ni commit sin pedido explícito.
+- Tests: `uv run pytest` (coverage mínimo 80%). No instalar deps ni commit sin pedido explícito.
+- Auth: login con rate limit en memoria (429 + `Retry-After` tras 5 fallos/min por IP+usuario), refresh token guardado como SHA-256, `get_current_user` revalida `is_active`/rol contra BD en cada request. `POST /auth/logout` revoca refresh token; `POST /auth/change-password` cambia la clave y revoca refresh token. Claim `must_change_password` si la clave es demo (`DemoSac123!`, etc.).
+- MySQL es opcional (`MYSQL_DATABASE_URL`): el engine es perezoso; `/fiscals/sync` responde 503 si no está configurado.
+- Backups: `uv run python scripts/backup.py` (pg_dump + zip de storage, retención con `--keep`). Limpieza: `uv run python scripts/cleanup_old_data.py` (dry-run por defecto; `--apply` para borrar).
 - `sac-administrative-backend.env` contiene credenciales reales: está gitignored, nunca versionarlo.
 
 ## Módulos actuales
 
-- `main.py`: FastAPI, CORS, `GET /health`, `include_router(..., prefix=/api/v1)`
+- `main.py`: FastAPI, CORS, `GET /health` (liveness), `GET /health/ready` (Postgres `SELECT 1`, 503 si falla), middleware de barra final tolerante, docs (`/docs`, `/redoc`, `/openapi.json`) solo con `ENVIRONMENT=local`, `include_router(..., prefix=/api/v1)`
 - `src/api/v1/`: auth, users, contributors, fiscals, visits, biometrics, scanning, dashboard, turns, ws, files
 - `src/services/`: visit, photo, biometrics (LBPH), scanning (OCR + resolución fiscal), turn
 - `src/infrastructure/storage/local_repository.py`: bloquea `..` y paths absolutos

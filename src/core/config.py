@@ -20,6 +20,17 @@ DEFAULT_INSECURE_AUTH_PASSWORDS = frozenset(
     }
 )
 
+#: Contraseña por defecto de los usuarios demo del seed. Si un usuario inicia
+#: sesión con una clave de esta lista, el frontend le pide cambiarla.
+DEMO_SEED_PASSWORD = "DemoSac123!"
+
+
+def is_insecure_password(password: str | None) -> bool:
+    """True si la contraseña es un valor demo/ejemplo conocido."""
+    if not password:
+        return False
+    return password.strip().lower() in DEFAULT_INSECURE_AUTH_PASSWORDS
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -36,13 +47,18 @@ class Settings(BaseSettings):
     # Database (from .env)
     DATABASE_URL: str
     DB_PRODUCTION_URL: str | None = None
-    MYSQL_DATABASE_URL: str
+    # MySQL es opcional: solo hace falta para sincronizar fiscales.
+    # Si no está configurado, /fiscals/sync responde 503 con un mensaje claro.
+    MYSQL_DATABASE_URL: str | None = None
     MYSQL_REQUIRE_SSL: bool = True
     FISCAL_SYNC_BATCH_SIZE: int = 500
     
     # Security
     SECRET_KEY: str 
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    # Rate limit de intentos fallidos de login (en memoria, por IP + usuario).
+    LOGIN_MAX_ATTEMPTS: int = 5
+    LOGIN_RATE_WINDOW_SECONDS: int = 60
     
     # App
     PROJECT_NAME: str = "Sistema Contribuyentes MVP"

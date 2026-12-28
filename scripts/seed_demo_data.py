@@ -1154,7 +1154,19 @@ def _print_summary(summary: dict[str, int], password: str) -> None:
     print("=====================\n")
 
 
+def _configure_stdout_utf8() -> None:
+    """Evita UnicodeEncodeError en consolas Windows legacy (cp1252/cp850)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main() -> int:
+    _configure_stdout_utf8()
     args = _parse_args()
     if args.database_url:
         os.environ["DATABASE_URL"] = args.database_url

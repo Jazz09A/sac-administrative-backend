@@ -103,8 +103,26 @@ async def update_refresh_token(
     refresh_token: Optional[str],
     expires_at: Optional[datetime],
 ) -> User:
-    user.refresh_token = refresh_token
+    """Guarda el refresh token. Recibe el token en claro y persiste su hash.
+
+    `None` revoca el refresh token (logout / cambio de contraseña).
+    """
+    from src.core.security import hash_refresh_token
+
+    user.refresh_token = hash_refresh_token(refresh_token) if refresh_token else None
     user.refresh_token_expires_at = expires_at
+    user.updated_at = datetime.utcnow()
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+    return user
+
+
+async def set_user_password(session: AsyncSession, user: User, new_password: str) -> User:
+    """Cambia la contraseña del usuario y revoca su refresh token."""
+    user.hashed_password = hash_password(new_password)
+    user.refresh_token = None
+    user.refresh_token_expires_at = None
     user.updated_at = datetime.utcnow()
     session.add(user)
     await session.commit()

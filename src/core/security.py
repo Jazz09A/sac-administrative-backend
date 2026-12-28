@@ -13,8 +13,11 @@ from jose import JWTError, jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from .config import get_settings
+from .database import get_db
 from .roles import OPERATOR_ROLES, ROLE_ADMIN, ROLE_FISCAL
 
 settings = get_settings()
@@ -28,6 +31,8 @@ class TokenData(BaseModel):
 class CurrentUser(BaseModel):
     person_id: str
     role: str
+    #: True cuando el usuario entró con una contraseña demo/conocida.
+    must_change_password: bool = False
 
 async def create_access_token(data: dict) -> str:
     """JWT para funcionario."""
@@ -41,6 +46,11 @@ async def create_access_token(data: dict) -> str:
 def create_refresh_token(length: int = 64) -> str:
     """Genera refresh token aleatorio URL-safe."""
     return secrets.token_urlsafe(length)
+
+
+def hash_refresh_token(token: str) -> str:
+    """Hash SHA-256 del refresh token: en la BD nunca se guarda en claro."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _normalize_password_for_bcrypt(password: str) -> bytes:
@@ -67,24 +77,50 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return bcrypt.checkpw(normalized, hashed_password.encode("utf-8"))
 
 async def verify_token(token: str) -> Optional[CurrentUser]:
-    """Verifica JWT y retorna datos del usuario."""
+    """Verifica la firma/expiración del JWT y retorna sus claims."""
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
         person_id: str = payload.get("sub")
         role: str = payload.get("role", ROLE_FISCAL)
         if person_id is None:
             return None
-        return CurrentUser(person_id=person_id, role=role)
+        return CurrentUser(
+            person_id=person_id,
+            role=role,
+            must_change_password=bool(payload.get("must_change_password", False)),
+        )
     except JWTError:
         return None
 
 
-async def get_current_user(token: str = Depends(oauth2_scheme)) -> CurrentUser:
-    """Dependencia para obtener el usuario actual desde el token JWT."""
-    user = await verify_token(token)
-    if not user:
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> CurrentUser:
+    """Dependencia del usuario actual: valida JWT y revalida contra la BD.
+
+    Relee `is_active` y `role` en cada request: un usuario desactivado o
+    degradado pierde el acceso al instante, sin esperar a que expire el token.
+    """
+    claims = await verify_token(token)
+    if not claims:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    return user
+
+    from src.models.user import User
+
+    result = await db.execute(select(User).where(User.person_id == claims.person_id))
+    db_user = result.scalar_one_or_none()
+    if db_user is None or not db_user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Usuario inactivo o no encontrado",
+        )
+
+    return CurrentUser(
+        person_id=db_user.person_id,
+        role=db_user.role,
+        must_change_password=claims.must_change_password,
+    )
 
 
 # Roles operativos: viven en src/core/roles.py (catálogo único).

@@ -55,21 +55,41 @@ def _build_mysql_async_url(raw_url: str) -> tuple[URL, bool]:
     return url.set(query=cleaned_query), require_ssl
 
 
-mysql_url, mysql_require_ssl = _build_mysql_async_url(settings.MYSQL_DATABASE_URL)
-mysql_connect_args = {"ssl": ssl.create_default_context()} if mysql_require_ssl else {}
+# Motor perezoso: MySQL es opcional. Solo se crea cuando algo intenta usarlo
+# (sincronización de fiscales); sin MYSQL_DATABASE_URL el resto de la API
+# arranca normalmente.
+_mysql_engine = None
+_mysql_session_factory = None
 
-if mysql_require_ssl:
-    _conditional_log("MySQL connection configured with TLS/SSL enabled.")
 
-mysql_engine = create_async_engine(mysql_url, echo=False, connect_args=mysql_connect_args)
-MySQLAsyncSessionLocal = async_sessionmaker(
-    mysql_engine, class_=AsyncSession, expire_on_commit=False
-)
+def _get_mysql_session_factory():
+    global _mysql_engine, _mysql_session_factory
+    if _mysql_session_factory is not None:
+        return _mysql_session_factory
+
+    raw_url = (settings.MYSQL_DATABASE_URL or "").strip()
+    if not raw_url:
+        raise RuntimeError(
+            "MYSQL_DATABASE_URL no está configurada: la sincronización de fiscales "
+            "requiere una conexión MySQL externa."
+        )
+
+    mysql_url, mysql_require_ssl = _build_mysql_async_url(raw_url)
+    mysql_connect_args = {"ssl": ssl.create_default_context()} if mysql_require_ssl else {}
+    if mysql_require_ssl:
+        _conditional_log("MySQL connection configured with TLS/SSL enabled.")
+
+    _mysql_engine = create_async_engine(mysql_url, echo=False, connect_args=mysql_connect_args)
+    _mysql_session_factory = async_sessionmaker(
+        _mysql_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    return _mysql_session_factory
 
 
 @asynccontextmanager
 async def get_mysql_session() -> AsyncSession:
-    async with MySQLAsyncSessionLocal() as session:
+    factory = _get_mysql_session_factory()
+    async with factory() as session:
         try:
             yield session
         finally:
@@ -77,5 +97,13 @@ async def get_mysql_session() -> AsyncSession:
 
 
 async def get_mysql_db():
-    async with get_mysql_session() as session:
-        yield session
+    from fastapi import HTTPException, status
+
+    try:
+        async with get_mysql_session() as session:
+            yield session
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc

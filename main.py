@@ -10,7 +10,9 @@ from contextlib import asynccontextmanager
 import logging
 
 from src.core.config import get_settings
-from src.core.database import init_db
+from src.core.database import engine, init_db
+from src.core.health import database_is_ready
+from src.core.slash_middleware import SlashNormalizeMiddleware
 from src.api.router import api_router
 
 settings = get_settings()
@@ -64,13 +66,16 @@ async def lifespan(_: FastAPI):
     yield
 
 
+# Documentación interactiva solo en local; en producción no se expone.
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if settings.is_local else None,
+    redoc_url="/redoc" if settings.is_local else None,
+    openapi_url="/openapi.json" if settings.is_local else None,
     lifespan=lifespan,
 )
+app.add_middleware(SlashNormalizeMiddleware)
 
 # CORS (frontend React)
 # Parsear ALLOWED_ORIGINS: soporta JSON ["a","b"] o CSV a,b,c
@@ -129,10 +134,21 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     )
 
 
-# Health check
+# Health check (liveness: solo dice que el proceso está arriba)
 @app.get("/health")
 async def health():
     return {"status": "healthy", "version": settings.VERSION}
+
+
+# Readiness: además comprueba que Postgres responde.
+@app.get("/health/ready")
+async def health_ready():
+    if not await database_is_ready(engine):
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "database": "error"},
+        )
+    return {"status": "ready", "database": "ok", "version": settings.VERSION}
 
 
 # API v1
