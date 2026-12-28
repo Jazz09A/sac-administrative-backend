@@ -14,8 +14,8 @@ services:
       POSTGRES_PASSWORD: sac_dev_password
       POSTGRES_DB: sac
     ports:
-      # 5432 libre en el host. Cambiar si colisiona con otro stack local.
-      - "5432:5432"
+      # 5432 lo ocupa electroaid-db. SAC usa 5433 (ver .env DATABASE_URL).
+      - "5433:5432"
     volumes:
       - sac-postgres-data:/var/lib/postgresql/data
     healthcheck:
