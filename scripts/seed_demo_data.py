@@ -82,13 +82,27 @@ USERS: tuple[tuple[str, str, str, str, str | None], ...] = (
         "fiscal",
         "Tributos Internos",
     ),
-    ("V19000004", "Ana Torres", "demo.manager@seniat.local", "coordinador", None),
+    ("V19000004", "Ana Torres", "demo.manager@seniat.local", "gerente", None),
     (
         "V19000005",
         "José Contreras",
         "demo.user@seniat.local",
         "fiscal",
         "Atención al Contribuyente",
+    ),
+    (
+        "V19000006",
+        "Rosa Martínez",
+        "demo.coordinator@seniat.local",
+        "coordinador",
+        "Fiscalización",
+    ),
+    (
+        "V19000007",
+        "Pedro Mendoza",
+        "demo.jefe@seniat.local",
+        "jefe_division",
+        None,
     ),
 )
 

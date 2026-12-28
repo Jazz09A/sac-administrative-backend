@@ -1,7 +1,8 @@
 """Repositorio Postgres del módulo de turnos.
 
-Última mod: 2026-12-17 | Changes: turnos — config, puestos, llamados y
-acceso público por QR (`visit_turn_access`).
+Última mod: 2026-12-28 | Changes: `last_call_by_officer` (volver a llamar
+post-cierre) y `recent_calls(since=...)` para no arrastrar llamados de
+días anteriores. Antes: config, puestos, llamados y acceso público por QR.
 """
 
 from __future__ import annotations
@@ -126,7 +127,11 @@ class PostgresTurnRepository:
         return list((await self.session.execute(statement)).all())
 
     async def recent_calls(
-        self, area_id: int, *, limit: int = 6
+        self,
+        area_id: int,
+        *,
+        limit: int = 6,
+        since: datetime | None = None,
     ) -> list[tuple[TurnCall, Visit]]:
         statement = (
             select(TurnCall, Visit)
@@ -136,7 +141,27 @@ class PostgresTurnRepository:
             .limit(limit)
             .options(selectinload(Visit.contributor))
         )
+        if since is not None:
+            statement = statement.where(TurnCall.called_at >= since)
         return list((await self.session.execute(statement)).all())
+
+    async def last_call_by_officer(
+        self, area_id: int, person_id: str
+    ) -> tuple[TurnCall, Visit] | None:
+        """Último llamado del funcionario en el área (independiente del estado
+        de la visita): alimenta el 'volver a llamar' post-cierre."""
+        statement = (
+            select(TurnCall, Visit)
+            .join(Visit, TurnCall.visit_id == Visit.id)
+            .where(
+                TurnCall.area_id == area_id,
+                func.lower(TurnCall.called_by_person_id) == person_id.strip().lower(),
+            )
+            .order_by(TurnCall.called_at.desc(), TurnCall.id.desc())
+            .limit(1)
+            .options(selectinload(Visit.contributor))
+        )
+        return (await self.session.execute(statement)).first()
 
     # -- operación -----------------------------------------------------------
     async def current_visit_for_officer(

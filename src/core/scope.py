@@ -1,7 +1,7 @@
 """
 Alcance de datos por rol para reportes (F5 — acceso por roles).
 
-Última mod: 2026-12-28 | Changes: alcance fiscal/coordinador/jefe.
+Última mod: 2026-12-28 | Changes: rol gerente (ve todo, solo lectura global).
 
 El frontend oculta lo que no corresponde, pero el backend manda: aquí se
 traduce el rol del JWT en el conjunto de coordinaciones (y persona) que el
@@ -17,6 +17,7 @@ from src.core.roles import (
     ROLE_ADMIN,
     ROLE_COORDINADOR,
     ROLE_FISCAL,
+    ROLE_GERENTE,
     ROLE_JEFE_DIVISION,
     ROLE_PORTERO,
 )
@@ -61,7 +62,7 @@ async def resolve_report_scope(db: AsyncSession, current_user) -> ReportScope:
     """
     role = current_user.role
 
-    if role == ROLE_ADMIN:
+    if role in (ROLE_ADMIN, ROLE_GERENTE):
         return ReportScope()
 
     if role == ROLE_PORTERO:

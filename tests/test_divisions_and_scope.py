@@ -44,6 +44,7 @@ from src.core.roles import (
     ROLE_ADMIN,
     ROLE_COORDINADOR,
     ROLE_FISCAL,
+    ROLE_GERENTE,
     ROLE_JEFE_DIVISION,
     ROLE_PORTERO,
     VALID_ROLES,
@@ -127,6 +128,7 @@ ADMIN = CurrentUser(person_id=PERSON_ID, role=ROLE_ADMIN)
 def test_catalogo_de_roles_es_el_nuevo() -> None:
     assert VALID_ROLES == {
         ROLE_ADMIN,
+        ROLE_GERENTE,
         ROLE_JEFE_DIVISION,
         ROLE_COORDINADOR,
         ROLE_FISCAL,
@@ -146,7 +148,14 @@ def test_role_label_es_legible_y_tolerante() -> None:
 
 @pytest.mark.parametrize(
     "role",
-    [ROLE_ADMIN, ROLE_JEFE_DIVISION, ROLE_COORDINADOR, ROLE_FISCAL, ROLE_PORTERO],
+    [
+        ROLE_ADMIN,
+        ROLE_GERENTE,
+        ROLE_JEFE_DIVISION,
+        ROLE_COORDINADOR,
+        ROLE_FISCAL,
+        ROLE_PORTERO,
+    ],
 )
 def test_user_create_acepta_el_catalogo_vigente(role: str) -> None:
     user = UserCreate(

@@ -1,6 +1,7 @@
 """
 API Areas: catálogo de departamentos (admin) y adscripción de funcionarios.
-Última mod: 2026-11-11 | Changes: F1 — áreas y user_areas (tablas nuevas, sin ALTER).
+Última mod: 2026-12-28 | Changes: `GET /assignments` con visibilidad por
+jerarquía (gerente todo, jefe sus coordinaciones, coordinador su área).
 """
 
 from typing import Annotated
@@ -11,7 +12,9 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_db
+from src.core.roles import ROLE_ADMIN, ROLE_COORDINADOR, ROLE_GERENTE, ROLE_JEFE_DIVISION
 from src.core.security import CurrentUser, get_current_user, require_admin, require_operator
+from src.crud import divisions as divisions_crud
 from src.crud import areas as areas_crud
 from src.models.area import (
     AreaCreate,
@@ -48,10 +51,11 @@ def _map_integrity_error(exc: IntegrityError) -> HTTPException:
 async def list_areas(
     db: DbSession,
     current_user: CurrentUser = Depends(get_current_user),
-    include_inactive: bool = Query(default=False, description="Solo admin"),
+    include_inactive: bool = Query(default=False, description="Solo admin/gerente"),
 ) -> list[AreaPublic]:
-    """Catálogo de áreas. Los operadores solo ven las activas; el admin puede pedir todas."""
-    if include_inactive and current_user.role != "admin":
+    """Catálogo de áreas. Los operadores solo ven las activas; el admin y el
+    gerente pueden pedir todas."""
+    if include_inactive and current_user.role not in (ROLE_ADMIN, ROLE_GERENTE):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Se requieren privilegios de administrador",
@@ -134,13 +138,43 @@ async def deactivate_area(
 @router.get("/assignments", response_model=list[UserAssignmentPublic])
 async def list_assignments(
     db: DbSession,
-    _: object = Depends(require_admin),
+    current_user: CurrentUser = Depends(get_current_user),
 ) -> list[UserAssignmentPublic]:
-    """Todos los usuarios con su área adscrita (panel admin)."""
+    """Usuarios con su área adscrita, filtrados por jerarquía (lectura).
+
+    El admin y el gerente ven todos; el jefe de división solo la gente de
+    las coordinaciones de sus divisiones; el coordinador solo la de su
+    coordinación. Fiscal y portero no consultan el personal (403). La
+    escritura (`PUT/DELETE`) sigue siendo solo admin.
+    """
+    role = current_user.role
+    if role in (ROLE_ADMIN, ROLE_GERENTE):
+        allowed_area_ids: set[int] | None = None
+    elif role == ROLE_JEFE_DIVISION:
+        division_areas = await divisions_crud.get_division_areas_by_person_id(
+            db, current_user.person_id
+        )
+        allowed_area_ids = {
+            area.id for area in division_areas if area.id is not None
+        }
+    elif role == ROLE_COORDINADOR:
+        area = await areas_crud.get_user_area_by_person_id(
+            db, current_user.person_id
+        )
+        allowed_area_ids = (
+            {area.id} if area is not None and area.id is not None else set()
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Se requiere el rol coordinador o superior",
+        )
     try:
         rows = await areas_crud.list_user_assignments(db)
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    if allowed_area_ids is not None:
+        rows = [row for row in rows if row["area_id"] in allowed_area_ids]
     return [UserAssignmentPublic.model_validate(row) for row in rows]
 
 

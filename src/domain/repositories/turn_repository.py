@@ -55,8 +55,23 @@ class TurnRepository(Protocol):
     async def latest_calls_by_station(self, area_id: int) -> list[tuple[TurnCall, Visit]]:
         """Último llamado de cada puesto del área, con la visita."""
 
-    async def recent_calls(self, area_id: int, *, limit: int = 6) -> list[tuple[TurnCall, Visit]]:
-        """Últimos N llamados del área (más reciente primero), con la visita."""
+    async def recent_calls(
+        self, area_id: int, *, limit: int = 6, since: datetime | None = None
+    ) -> list[tuple[TurnCall, Visit]]:
+        """Últimos N llamados del área (más reciente primero), con la visita.
+
+        `since` acota a los llamados a partir de esa marca temporal (p. ej.
+        el inicio del día local: la pantalla no arrastra llamados de ayer).
+        """
+
+    async def last_call_by_officer(
+        self, area_id: int, person_id: str
+    ) -> tuple[TurnCall, Visit] | None:
+        """Último llamado hecho por ese funcionario en el área, con la visita.
+
+        Sirve al 'volver a llamar' cuando ya no hay turno en atención: se
+        re-anuncia el último que ese mismo fiscal llamó (aunque esté cerrada).
+        """
 
     # -- operación -----------------------------------------------------------
     async def current_visit_for_officer(

@@ -52,7 +52,7 @@ uv run python scripts/cleanup_old_data.py --apply --visits-days 365 --orphan-fil
 
 ## Datos de demo
 
-`scripts/seed_demo_data.py` siembra un escenario completo: 6 áreas (una inactiva), 5 usuarios demo con área adscrita (roles actuales: admin, portero, fiscal, coordinador), 4 fiscales, 12 contribuyentes y ~48 visitas de los últimos 7 días con ticket, transiciones auditadas (incluye una reversión), bitácora y foto de evidencia. El script reconfigura stdout a UTF-8 para consolas Windows legacy.
+`scripts/seed_demo_data.py` siembra un escenario completo: 6 áreas (una inactiva), 7 usuarios demo con área adscrita (roles actuales: admin, gerente, jefe_division, portero, fiscal, coordinador), 4 fiscales, 12 contribuyentes y ~48 visitas de los últimos 7 días con ticket, transiciones auditadas (incluye una reversión), bitácora y foto de evidencia. El script reconfigura stdout a UTF-8 para consolas Windows legacy.
 
 Es idempotente: cada visita sembrada se marca con `file_number = SEED-*`, y el resto se busca por su clave natural (cédula, RIF, `person_id`, `external_id`, nombre de área).
 
@@ -69,8 +69,10 @@ Usuarios demo (clave `DemoSac123!` **solo en local**; fuera de local el script e
 | `V19000001` | `portero` | Atención al Contribuyente |
 | `V19000002` | `fiscal` | Fiscalización |
 | `V19000003` | `fiscal` | Tributos Internos |
-| `V19000004` | `coordinador` | sin área (ve todas las colas) |
+| `V19000004` | `gerente` | sin área (ve todo en modo lectura) |
 | `V19000005` | `fiscal` | Atención al Contribuyente |
+| `V19000006` | `coordinador` | Fiscalización |
+| `V19000007` | `jefe_division` | sin área (ve sus coordinaciones vía divisiones) |
 
 El admin inicial (`V00000000` / `DemoSac123!`) se crea en el arranque con `AUTH_PERSON_ID`/`AUTH_PASSWORD`.
 
@@ -83,7 +85,7 @@ El admin inicial (`V00000000` / `DemoSac123!`) se crea en el arranque con `AUTH_
 - `POST /api/v1/auth/logout` revoca el refresh token. `POST /api/v1/auth/change-password` valida actual, exige nueva distinta y no demo, guarda hash bcrypt y revoca refresh token.
 - Claim `must_change_password`: el login lo marca `true` si la contraseña actual es una clave demo conocida (`DemoSac123!`, `cambiar-en-produccion`, etc.). El frontend avisa y ofrece cambiarla.
 - Con `ENVIRONMENT != local`, el arranque falla si `AUTH_PASSWORD` es un valor demo/ejemplo (`DemoSac123!`, `cambiar-en-produccion`, `admin`, etc.).
-- Roles: `admin`, `jefe_division`, `coordinador`, `fiscal`, `portero`
+- Roles: `admin`, `gerente`, `jefe_division`, `coordinador`, `fiscal`, `portero`. Jerarquía de visibilidad: el gerente ve todo (solo lectura), el jefe de división sus coordinaciones, el coordinador su gente y el fiscal su puesto. `GET /areas/assignments` filtra por ese alcance; la escritura es solo admin
 - Operador (`require_operator`): todos los roles anteriores
 - Solo admin: CRUD `/users`, `DELETE /visits/{id}`, `POST /fiscals/sync`
 - `REQUIRE_AUTH` existe en config **pero no se lee** en `Depends`: las rutas protegidas siempre exigen JWT

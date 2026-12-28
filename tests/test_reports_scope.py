@@ -37,7 +37,7 @@ from fake_session import FakeAsyncSession, FakeResult
 
 from src.api.v1 import visits as visits_module
 from src.core.database import get_db
-from src.core.roles import ROLE_FISCAL, ROLE_JEFE_DIVISION
+from src.core.roles import ROLE_FISCAL, ROLE_GERENTE, ROLE_JEFE_DIVISION
 from src.core.security import CurrentUser, get_current_user
 from src.models.area import Area
 from src.models.contributor import Contributor, ContributorType
@@ -212,6 +212,27 @@ def test_jefe_con_varias_coordinaciones_post_filtra(monkeypatch) -> None:
     assert response.status_code == 200
     assert [item["department"] for item in response.json()["items"]] == [MIA, OTRA]
     assert stub.calls[0][1]["department"] is None  # el servicio no filtra: el alcance sí
+
+
+def test_gerente_ve_todo_sin_restriccion(monkeypatch) -> None:
+    """El gerente es global: ve todas las coordinaciones sin consultar
+    adscripciones de división (misma vista de datos que el admin)."""
+    stub = _patch_service(
+        monkeypatch,
+        [
+            AreaReportItem(department=MIA),
+            AreaReportItem(department=OTRA),
+        ],
+    )
+    # Sin área adscrita (gerente global): la única consulta es el lookup
+    # del usuario, que no devuelve fila.
+    session = FakeAsyncSession(results=[FakeResult(rows=[])])
+    response = _client(session, CurrentUser(person_id=PERSON_ID, role=ROLE_GERENTE)).get(
+        "/api/v1/visits/reports/areas"
+    )
+    assert response.status_code == 200
+    assert [item["department"] for item in response.json()["items"]] == [MIA, OTRA]
+    assert stub.calls[0][1]["department"] is None
 
 
 def test_reversiones_se_acotan_a_la_coordinacion(monkeypatch) -> None:

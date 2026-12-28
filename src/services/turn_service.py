@@ -6,7 +6,9 @@ El lock por área evita que dos puestos llamen al mismo ticket.
 
 `ensure_turn_access` emite el token secreto (QR) de una visita y `my_turn`
 arma el snapshot personal que ve el portador en su teléfono.
-Última mod: 2026-12-17 | Changes: turnos — acceso público por QR.
+Última mod: 2026-12-28 | Changes: `recall` cae al último llamado del propio
+funcionario tras cerrar (volver a llamar) y `build_display` filtra los
+llamados al día en curso deduplicando por visita.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import Any
 from uuid import UUID
 
@@ -46,6 +48,17 @@ from src.models.visit import VENEZUELA_TZ, Visit, VisitClose, VisitStatus
 from src.services.visit_service import VisitFlowError, VisitService
 
 RECENT_LIMIT = 6
+
+
+def _day_start_utc_naive() -> datetime:
+    """Medianoche del día actual en Venezuela, como UTC naive.
+
+    `TurnCall.called_at` se guarda en UTC naive: así la pantalla solo
+    muestra llamados de hoy y no arrastra los de días anteriores.
+    """
+    today = datetime.now(VENEZUELA_TZ).date()
+    local_midnight = datetime.combine(today, time.min, tzinfo=VENEZUELA_TZ)
+    return local_midnight.astimezone(UTC).replace(tzinfo=None)
 
 
 class TurnFlowError(ValueError):
@@ -332,15 +345,27 @@ class TurnService:
         actor_person_id: str,
         actor_name: str | None,
     ) -> TurnCallDisplay:
-        """Re-anuncia el turno que el puesto tiene en atención."""
+        """Re-anuncia el turno que el puesto tiene en atención.
+
+        Si ya no hay turno en atención (se cerró sin llamar a otro), cae al
+        **último llamado de ese mismo funcionario** en el área: la persona
+        que atendió puede volver a llamarla. Es solo un anuncio: el estado
+        de la visita no cambia.
+        """
         await self.ensure_enabled(area)
         current = await self.store.current_visit_for_officer(
             person_id=actor_person_id, department=area.name
         )
-        if current is None:
-            raise TurnFlowError("No hay un turno en atención para repetir")
+        visit: Visit | None = current
+        if visit is None:
+            last = await self.store.last_call_by_officer(
+                area.id or 0, actor_person_id
+            )
+            if last is None:
+                raise TurnFlowError("No hay un turno en atención para repetir")
+            visit = last[1]
         call = await self.store.record_call(
-            visit_id=current.id,
+            visit_id=visit.id,
             area_id=area.id or 0,
             station_id=station.id or 0,
             called_by_person_id=actor_person_id,
@@ -348,7 +373,7 @@ class TurnService:
             is_recall=True,
         )
         return _call_display(
-            call, visit=current, station=station, officer_name=actor_name
+            call, visit=visit, station=station, officer_name=actor_name
         )
 
     # -- pantalla pública --------------------------------------------------------
@@ -393,12 +418,19 @@ class TurnService:
         current_calls.sort(key=lambda item: item.called_at, reverse=True)
 
         recent: list[TurnCallDisplay] = []
+        seen_visits: set[UUID] = set()
         for call, visit in await self.store.recent_calls(
-            area.id or 0, limit=RECENT_LIMIT
+            area.id or 0,
+            limit=RECENT_LIMIT * 2,
+            since=_day_start_utc_naive(),
         ):
             station = by_station.get(call.station_id)
             if station is None:
                 continue
+            if visit.id in seen_visits:
+                # Un turno re-llamado no ocupa dos filas: vale el último.
+                continue
+            seen_visits.add(visit.id)
             recent.append(
                 _call_display(
                     call,
@@ -407,6 +439,8 @@ class TurnService:
                     officer_name=await _officer_name(station),
                 )
             )
+            if len(recent) >= RECENT_LIMIT:
+                break
 
         queue = await self.visit_service.list_queue(department=area.name)
         waiting_visits = [

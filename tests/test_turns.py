@@ -154,6 +154,7 @@ class InMemoryTurnStore:
         self.locked = 0
         self.current: Visit | None = None
         self.accesses: dict[UUID, VisitTurnAccess] = {}
+        self.visits_by_id: dict[UUID, Visit] = {}
 
     def add_station(self, station: TurnStation) -> TurnStation:
         self.stations[station.id or 0] = station
@@ -228,9 +229,37 @@ class InMemoryTurnStore:
         return []
 
     async def recent_calls(
-        self, area_id: int, *, limit: int = 6
+        self,
+        area_id: int,
+        *,
+        limit: int = 6,
+        since: datetime | None = None,
     ) -> list[tuple[TurnCall, Visit]]:
-        return []
+        calls = [
+            call
+            for call in self.calls
+            if call.area_id == area_id and (since is None or call.called_at >= since)
+        ]
+        calls.sort(key=lambda call: (call.called_at, call.id or 0), reverse=True)
+        return [
+            (call, self.visits_by_id[call.visit_id])
+            for call in calls[:limit]
+            if call.visit_id in self.visits_by_id
+        ]
+
+    async def last_call_by_officer(
+        self, area_id: int, person_id: str
+    ) -> tuple[TurnCall, Visit] | None:
+        wanted = person_id.strip().lower()
+        for call in reversed(self.calls):
+            if call.area_id != area_id:
+                continue
+            if call.called_by_person_id.strip().lower() != wanted:
+                continue
+            visit = self.visits_by_id.get(call.visit_id)
+            if visit is not None:
+                return call, visit
+        return None
 
     async def current_visit_for_officer(
         self, *, person_id: str, department: str
@@ -288,6 +317,8 @@ def _service(
         handoff_repo=None,
     )
     store = InMemoryTurnStore(config=config or AreaTurnConfig(area_id=3, enabled=True))
+    for visit in visits:
+        store.visits_by_id[visit.id] = visit
     return TurnService(store=store, visit_service=visit_service), store, visit_repo, contributor_repo
 
 
@@ -454,8 +485,54 @@ async def test_recall_repite_turno_en_atencion() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recall_sin_turno_actual_falla() -> None:
+async def test_recall_sin_turno_actual_ni_llamados_previos_falla() -> None:
     service, _, _, _ = _service([])
+    with pytest.raises(TurnFlowError):
+        await service.recall(
+            area=AREA, station=_station(), actor_person_id="V999", actor_name=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_recall_tras_cerrar_repite_al_ultimo_llamado_por_ese_fiscal() -> None:
+    """Volver a llamar: sin turno en atención, cae al último que el propio
+    fiscal llamó (aunque la visita ya esté cerrada) y lo re-anuncia."""
+    closed = _visit(VisitStatus.ATENDIDO, name="Ana Torres")
+    service, store, _, _ = _service([closed])
+    now = datetime.now(UTC).replace(tzinfo=None)
+    await store.record_call(
+        visit_id=closed.id,
+        area_id=3,
+        station_id=7,
+        called_by_person_id="V999",
+        called_at=now - timedelta(minutes=5),
+    )
+    store.current = None  # la atención ya se cerró
+
+    display = await service.recall(
+        area=AREA, station=_station(), actor_person_id="V999", actor_name=None
+    )
+
+    assert display.visit_id == closed.id
+    assert display.is_recall is True
+    assert display.label == "Ana T."
+    assert closed.status == VisitStatus.ATENDIDO  # el anuncio no reabre la visita
+    assert store.calls[-1].is_recall is True
+
+
+@pytest.mark.asyncio
+async def test_recall_no_toma_el_ultimo_llamado_de_otro_fiscal() -> None:
+    """El fallback es del propio fiscal: no se apropia del último llamado
+    de otro funcionario del área."""
+    other_call = _visit(VisitStatus.ATENDIDO, name="Luis Paz")
+    service, store, _, _ = _service([other_call])
+    await store.record_call(
+        visit_id=other_call.id,
+        area_id=3,
+        station_id=7,
+        called_by_person_id="V777",
+        called_at=datetime.now(UTC).replace(tzinfo=None),
+    )
     with pytest.raises(TurnFlowError):
         await service.recall(
             area=AREA, station=_station(), actor_person_id="V999", actor_name=None
@@ -511,9 +588,19 @@ class _DisplayStore(InMemoryTurnStore):
                 latest[call.station_id] = call
         return [(call, self._visits[call.visit_id]) for call in latest.values()]
 
-    async def recent_calls(self, area_id: int, *, limit: int = 6):
+    async def recent_calls(
+        self,
+        area_id: int,
+        *,
+        limit: int = 6,
+        since: datetime | None = None,
+    ):
         calls = sorted(
-            (c for c in self.calls if c.area_id == area_id),
+            (
+                c
+                for c in self.calls
+                if c.area_id == area_id and (since is None or c.called_at >= since)
+            ),
             key=lambda c: c.called_at,
             reverse=True,
         )[:limit]
@@ -580,6 +667,64 @@ async def test_build_display_sanitiza_y_filtra() -> None:
     assert "V12345678" not in payload
     assert "cedula" not in payload
     assert "rif" not in payload
+
+
+@pytest.mark.asyncio
+async def test_build_display_recent_solo_hoy_y_sin_duplicados() -> None:
+    """"Últimos llamados": solo llamados del día en curso (hora Venezuela) y
+    una sola fila por visita aunque se haya re-llamado."""
+    called = _visit(VisitStatus.ATENDIDO, name="Ana Torres")
+    yesterday = _visit(VisitStatus.ATENDIDO, name="Luis Paz")
+
+    all_visits = {v.id: v for v in [called, yesterday]}
+    config = AreaTurnConfig(area_id=3, enabled=True)
+    visit_repo = InMemoryVisitRepository()
+    contributor_repo = FakeContributorRepository()
+    for visit in all_visits.values():
+        visit_repo.add(visit)
+        contributor_repo.register(visit.contributor)
+    visit_service = VisitService(
+        contributor_repo=contributor_repo,
+        fiscal_repo=FakeFiscalRepository(),
+        visit_repo=visit_repo,
+        audit_repo=FakeAuditRepository(),
+    )
+    store = _DisplayStore(config, all_visits)
+    station = _station()
+    store.add_station(station)
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    # Llamado original + re-llamado de la misma persona (dos filas de TurnCall).
+    await store.record_call(
+        visit_id=called.id,
+        area_id=3,
+        station_id=station.id or 0,
+        called_by_person_id="V999",
+        called_at=now - timedelta(minutes=5),
+    )
+    await store.record_call(
+        visit_id=called.id,
+        area_id=3,
+        station_id=station.id or 0,
+        called_by_person_id="V999",
+        called_at=now - timedelta(minutes=1),
+        is_recall=True,
+    )
+    # Llamado de ayer: la pantalla no lo arrastra al día siguiente.
+    await store.record_call(
+        visit_id=yesterday.id,
+        area_id=3,
+        station_id=station.id or 0,
+        called_by_person_id="V888",
+        called_at=now - timedelta(days=1),
+    )
+
+    service = TurnService(store=store, visit_service=visit_service)
+    display = await service.build_display(
+        area=AREA, stations=[station], officer_resolver=None
+    )
+
+    assert [item.visit_id for item in display.recent] == [called.id]
 
 
 # ---------------------------------------------------------------------------
