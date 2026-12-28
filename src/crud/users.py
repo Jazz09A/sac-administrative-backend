@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.core.roles import ROLE_FISCAL
 from src.core.security import hash_password
 from src.models.user import User, UserCreate, UserUpdate
 
@@ -39,7 +40,7 @@ async def create_user(session: AsyncSession, user_in: UserCreate) -> User:
         full_name=user_in.full_name.strip(),
         email=user_in.email.strip().lower() if user_in.email else None,
         is_active=user_in.is_active,
-        role=user_in.role or "user",
+        role=user_in.role or ROLE_FISCAL,
         hashed_password=hash_password(user_in.password),
     )
     session.add(db_user)

@@ -57,8 +57,8 @@ def test_visit_status_includes_desk_flow() -> None:
     assert VisitStatus.REMITIDO.value == "remitido"
 
 
-def test_gate_officer_manager_roles_are_valid() -> None:
-    for role in ("gate", "officer", "manager", "admin", "user"):
+def test_catalog_roles_are_valid() -> None:
+    for role in ("portero", "fiscal", "coordinador", "jefe_division", "admin"):
         user = UserCreate(
             person_id="V12345678",
             full_name="Operador",

@@ -1158,12 +1158,17 @@ class VisitService:
         date_from: date | None = None,
         date_to: date | None = None,
         department: str | None = None,
+        departments: list[str] | tuple[str, ...] | None = None,
+        actor_person_id: str | None = None,
     ) -> list[OfficerReportItem]:
         """Quién atendió cuántas personas y en cuánto tiempo.
 
         Con pasajes, la última llamada de **cada tramo** manda: el funcionario
         de A y el de B cuentan su propia atención, aunque la visita sea la
         misma. Sin pasajes se conserva la derivación desde la auditoría.
+
+        `departments` acota a un conjunto de coordinaciones (alcance del rol,
+        F5) y `actor_person_id` a una sola persona (el fiscal ve lo suyo).
         """
         if self.passage_repo is None:
             if self.audit_repo is None:
@@ -1179,7 +1184,11 @@ class VisitService:
             for transition, visit in last_call.values():
                 if department is not None and (visit.department or "") != department:
                     continue
+                if departments is not None and (visit.department or "") not in departments:
+                    continue
                 actor_id = transition.actor_person_id
+                if actor_person_id is not None and actor_id != actor_person_id:
+                    continue
                 entry = stats_legacy.setdefault(
                     actor_id,
                     {
@@ -1226,8 +1235,12 @@ class VisitService:
         for passage, visit in rows:
             if department is not None and (visit.department or "") != department:
                 continue
+            if departments is not None and (visit.department or "") not in departments:
+                continue
             actor_id = (passage.called_by_person_id or "").strip()
             if not actor_id:
+                continue
+            if actor_person_id is not None and actor_id != actor_person_id:
                 continue
             entry = stats.setdefault(
                 actor_id,

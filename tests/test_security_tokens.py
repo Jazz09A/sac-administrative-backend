@@ -44,12 +44,12 @@ from src.core.security import (
 
 @pytest.mark.asyncio
 async def test_access_token_roundtrip() -> None:
-    token = await create_access_token({"sub": "V12345678", "role": "officer"})
+    token = await create_access_token({"sub": "V12345678", "role": "fiscal"})
     user = await verify_token(token)
 
     assert user is not None
     assert user.person_id == "V12345678"
-    assert user.role == "officer"
+    assert user.role == "fiscal"
 
 
 @pytest.mark.asyncio
@@ -60,7 +60,7 @@ async def test_verify_token_basura_devuelve_none() -> None:
 @pytest.mark.asyncio
 async def test_verify_token_sin_sub_devuelve_none() -> None:
     """Token válido pero sin `sub`: no hay usuario que devolver."""
-    token = jwt.encode({"role": "gate"}, os.environ["SECRET_KEY"], algorithm="HS256")
+    token = jwt.encode({"role": "portero"}, os.environ["SECRET_KEY"], algorithm="HS256")
     assert await verify_token(token) is None
 
 
@@ -71,11 +71,11 @@ async def test_verify_token_con_otra_clave_devuelve_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_verify_token_sin_role_asume_user() -> None:
+async def test_verify_token_sin_role_asume_fiscal() -> None:
     token = jwt.encode({"sub": "V12345678"}, os.environ["SECRET_KEY"], algorithm="HS256")
     user = await verify_token(token)
     assert user is not None
-    assert user.role == "user"
+    assert user.role == "fiscal"
 
 
 @pytest.mark.asyncio
@@ -128,7 +128,7 @@ async def test_require_admin_admite_solo_admin() -> None:
     assert await require_admin(admin) == admin
 
     with pytest.raises(HTTPException) as exc:
-        await require_admin(CurrentUser(person_id="V2", role="officer"))
+        await require_admin(CurrentUser(person_id="V2", role="fiscal"))
     assert exc.value.status_code == 403
 
 

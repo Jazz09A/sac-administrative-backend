@@ -9,7 +9,18 @@ ruidosamente en lugar de devolver datos falsos silenciosos.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, get_args
+
+
+def _is_int_pk(obj: Any) -> bool:
+    """True si la columna `id` del modelo es de tipo entero."""
+    try:
+        field = type(obj).model_fields.get("id")
+        annotation = getattr(field, "annotation", None)
+        candidates = get_args(annotation) or (annotation,)
+        return any(candidate is int for candidate in candidates)
+    except Exception:  # noqa: BLE001 - modelos sin campos pydantic
+        return False
 
 
 class FakeResult:
@@ -64,6 +75,7 @@ class FakeAsyncSession:
         self.rolled_back = 0
         self.refreshed: list[Any] = []
         self._objects: list[Any] = list(objects or [])
+        self._seq = 0
 
     # -- consulta ---------------------------------------------------------
     async def execute(self, statement: Any, params: Any = None) -> FakeResult:
@@ -91,6 +103,14 @@ class FakeAsyncSession:
 
     async def refresh(self, obj: Any, attribute_names: Any = None) -> Any:
         self.refreshed.append(obj)
+        # Simula el RETURNING de la BD: la fila recién insertada ya tiene PK.
+        # Solo para columnas int (el id de User es UUID: no se toca).
+        try:
+            if getattr(obj, "id", None) is None and _is_int_pk(obj):
+                self._seq += 1
+                obj.id = self._seq
+        except Exception:  # noqa: BLE001 - el fake no debe romper un test
+            pass
         return obj
 
     async def commit(self) -> None:

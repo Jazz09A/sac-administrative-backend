@@ -19,8 +19,8 @@ from src.core.security import CurrentUser, require_roles
 
 @pytest.mark.asyncio
 async def test_require_roles_allows_matching_role() -> None:
-    checker = require_roles("gate", "admin")
-    user = CurrentUser(person_id="V123", role="gate")
+    checker = require_roles("portero", "admin")
+    user = CurrentUser(person_id="V123", role="portero")
     assert await checker(user) == user
 
 
@@ -28,5 +28,5 @@ async def test_require_roles_allows_matching_role() -> None:
 async def test_require_roles_rejects_other_role() -> None:
     checker = require_roles("admin")
     with pytest.raises(HTTPException) as exc:
-        await checker(CurrentUser(person_id="V123", role="user"))
+        await checker(CurrentUser(person_id="V123", role="fiscal"))
     assert exc.value.status_code == 403

@@ -61,7 +61,7 @@ def test_user_assignment_public_acepta_sin_area() -> None:
             "user_id": user_id,
             "person_id": "V10000000",
             "full_name": "Funcionario Demo",
-            "role": "officer",
+            "role": "fiscal",
             "is_active": True,
             "area_id": None,
             "area_name": None,

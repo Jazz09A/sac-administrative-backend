@@ -48,7 +48,7 @@ def fake_session() -> FakeAsyncSession:
         full_name="Operador de Prueba",
         email="operador@local",
         is_active=True,
-        role="officer",
+        role="fiscal",
         hashed_password=hash_password(PASSWORD),
     )
     return FakeAsyncSession(results=[FakeResult(scalar=user)])

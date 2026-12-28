@@ -11,6 +11,7 @@ from sqlmodel import SQLModel
 # Ensure SQLModel registry loads all mapped classes.
 import src.models.area  # noqa: F401
 import src.models.contributor  # noqa: F401
+import src.models.division  # noqa: F401
 import src.models.face_template  # noqa: F401
 import src.models.fiscal  # noqa: F401
 import src.models.photo  # noqa: F401

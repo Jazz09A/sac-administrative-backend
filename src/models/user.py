@@ -6,10 +6,15 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from pydantic import Field as PydanticField
+from pydantic import field_validator
 from sqlalchemy import Column
 from sqlmodel import Field, SQLModel
 
 from src.core.datetime_type import UtcNaiveDateTime
+from src.core.roles import ROLE_FISCAL, VALID_ROLES
+
+#: Catálogo vigente de roles (src/core/roles.py). Se valida aquí y en el CRUD.
+ROLE_PATTERN = f"^({'|'.join(sorted(VALID_ROLES))})$"
 
 
 class UserBase(SQLModel):
@@ -22,14 +27,14 @@ class UserBase(SQLModel):
     full_name: str = PydanticField(..., min_length=1, max_length=255)
     email: Optional[str] = PydanticField(default=None, max_length=255)
     is_active: bool = Field(default=True)
-    role: str = Field(default="user")  # "admin" or "user"
+    role: str = Field(default=ROLE_FISCAL)  # catálogo de src/core/roles.py
 
 
 class UserCreate(UserBase):
     password: str = PydanticField(..., min_length=8, max_length=256)
     role: Optional[str] = PydanticField(
-        default="user",
-        pattern="^(admin|user|gate|officer|manager)$",
+        default=ROLE_FISCAL,
+        pattern=ROLE_PATTERN,
     )
 
 
@@ -40,7 +45,7 @@ class UserUpdate(SQLModel):
     is_active: Optional[bool] = None
     role: Optional[str] = PydanticField(
         default=None,
-        pattern="^(admin|user|gate|officer|manager)$",
+        pattern=ROLE_PATTERN,
     )
 
 
@@ -66,7 +71,7 @@ class User(UserBase, table=True):  # type: ignore
     person_id: str = Field(index=True, unique=True, max_length=20)
     email: Optional[str] = Field(default=None, index=True, unique=True, max_length=255)
     hashed_password: str = Field(max_length=255)
-    role: str = Field(default="user", max_length=20)
+    role: str = Field(default=ROLE_FISCAL, max_length=20)
     last_login_at: Optional[datetime] = Field(
         default=None, sa_column=Column(UtcNaiveDateTime, nullable=True)
     )

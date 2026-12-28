@@ -27,6 +27,7 @@ from sqlmodel import select
 from src.core.config import Settings, get_settings
 from src.core.database import get_db
 from src.core.dev_preview import dev_preview_area
+from src.core.scope import ReportScope, resolve_report_scope
 from src.core.security import CurrentUser, get_current_user, require_admin, require_operator
 from src.crud.areas import get_area_by_name, get_user_area_by_person_id
 from src.infrastructure.postgres.contributor_postgres_repository import (
@@ -178,6 +179,33 @@ async def _effective_department(
     )
 
 
+async def _scoped_department(
+    request: Request,
+    db: AsyncSession,
+    current_user: CurrentUser,
+    requested: str | None,
+    scope: ReportScope,
+) -> str | None:
+    """Coordinación a pasar al servicio, respetando el alcance del rol.
+
+    - Sin alcance (admin): comportamiento anterior (vista previa DEV >
+      adscripción > lo pedido).
+    - Con alcance: lo pedido fuera del ámbito es 403; con una sola
+      coordinación se filtra en la consulta y con varias el llamador hace
+      el post-filtro con `scope`.
+    """
+    if scope.unrestricted:
+        return await _effective_department(request, db, current_user, requested)
+    if requested and not scope.allows_department(requested):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Coordinación fuera de tu alcance",
+        )
+    if len(scope.departments) == 1:
+        return scope.departments[0]
+    return None
+
+
 async def _resolve_actor(
     db: AsyncSession, current_user: CurrentUser
 ) -> tuple[str, str | None]:
@@ -237,11 +265,21 @@ async def fiscal_visits_report(
     skip: int = 0,
     limit: int = 100,
     db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
 ) -> FiscalVisitsReportResponse:
+    """Reporte por fiscal, acotado al alcance del rol (F5).
+
+    Coordinador: su coordinación. Jefe: sus divisiones. Fiscal: su
+    coordinación (la consola no le muestra esta página). Portero: 403.
+    """
     if date_from is None and date_to is None:
         today_ve = _venezuela_today()
         date_from = today_ve
         date_to = today_ve
+
+    scope = await resolve_report_scope(db, current_user)
+    if not scope.unrestricted and not scope.departments:
+        return FiscalVisitsReportResponse(total=0, skip=skip, limit=limit, items=[])
 
     base_statement = (
         select(Visit, Contributor, Fiscal)
@@ -249,6 +287,8 @@ async def fiscal_visits_report(
         .join(Fiscal, Visit.fiscal_id == Fiscal.id, isouter=True)
         .where(Visit.deleted_at.is_(None))
     )
+    if not scope.unrestricted:
+        base_statement = base_statement.where(Visit.department.in_(scope.departments))
 
     if fiscal_id:
         base_statement = base_statement.where(Visit.fiscal_id == fiscal_id)
@@ -636,15 +676,21 @@ async def areas_report(
 ) -> AreaReportResponse:
     """Reporte por área: volúmenes por estado y tiempos promedio.
 
-    Mismo contrato de área que `/queue`: el funcionario con área adscrita
-    solo ve su área; admin/manager puede filtrar o ver todas.
+    Mismo contrato de área que `/queue`: el alcance del rol manda (F5) —
+    fiscal/coordinador ven su coordinación, el jefe sus divisiones y el
+    admin puede filtrar o ver todas.
     """
     if fecha_desde is None and fecha_hasta is None:
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
-    effective_department = await _effective_department(
-        request, db, current_user, departamento
+
+    scope = await resolve_report_scope(db, current_user)
+    if not scope.unrestricted and not scope.departments:
+        return AreaReportResponse(date_from=fecha_desde, date_to=fecha_hasta, items=[])
+
+    effective_department = await _scoped_department(
+        request, db, current_user, departamento, scope
     )
     service = _visit_service(db, with_audit=True)
     try:
@@ -655,6 +701,7 @@ async def areas_report(
         )
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    items = scope.filter_items(items)
     return AreaReportResponse(
         date_from=fecha_desde,
         date_to=fecha_hasta,
@@ -673,18 +720,27 @@ async def officers_report(
     """Reporte por funcionario: cuántas personas atendió y sus tiempos.
 
     Quien llamó atiende: el actor se deriva de la auditoría de transiciones.
-    No aplica adscripción; la vista previa DEV la filtra en local.
+    Alcance (F5): el fiscal ve solo su persona, el coordinador su
+    coordinación y el jefe sus divisiones; el admin ve todo (la vista
+    previa DEV sigue filtrando en local).
     """
     if fecha_desde is None and fecha_hasta is None:
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
+
+    scope = await resolve_report_scope(db, current_user)
+    if not scope.unrestricted and not scope.departments:
+        return OfficerReportResponse(date_from=fecha_desde, date_to=fecha_hasta, items=[])
+
     service = _visit_service(db, with_audit=True)
     try:
         items = await service.report_officers(
             date_from=fecha_desde,
             date_to=fecha_hasta,
-            department=dev_preview_area(request),
+            department=dev_preview_area(request) if scope.unrestricted else None,
+            departments=None if scope.unrestricted else scope.departments,
+            actor_person_id=scope.person_id,
         )
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
@@ -700,13 +756,24 @@ async def reversals_report(
     fecha_hasta: date | None = None,
     departamento: str | None = None,
 ) -> ReversalReportResponse:
-    """Reversiones auditadas del rango: quién movió hacia atrás y por qué."""
+    """Reversiones auditadas del rango: quién movió hacia atrás y por qué.
+
+    Alcance (F5): fiscal/coordinador ven su coordinación, el jefe sus
+    divisiones y el admin todo.
+    """
     if fecha_desde is None and fecha_hasta is None:
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
-    effective_department = await _effective_department(
-        request, db, current_user, departamento
+
+    scope = await resolve_report_scope(db, current_user)
+    if not scope.unrestricted and not scope.departments:
+        return ReversalReportResponse(
+            date_from=fecha_desde, date_to=fecha_hasta, total=0, items=[]
+        )
+
+    effective_department = await _scoped_department(
+        request, db, current_user, departamento, scope
     )
     service = _visit_service(db, with_audit=True)
     try:
@@ -717,6 +784,7 @@ async def reversals_report(
         )
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    items = scope.filter_items(items)
     return ReversalReportResponse(
         date_from=fecha_desde,
         date_to=fecha_hasta,
@@ -734,13 +802,23 @@ async def derivations_report(
     fecha_hasta: date | None = None,
     departamento: str | None = None,
 ) -> DerivationReportResponse:
-    """Derivaciones del rango: origen, destino, motivo y funcionario."""
+    """Derivaciones del rango: origen, destino, motivo y funcionario.
+
+    Alcance (F5): cuenta la derivación si toca una coordinación del rol.
+    """
     if fecha_desde is None and fecha_hasta is None:
         today_ve = _venezuela_today()
         fecha_desde = today_ve
         fecha_hasta = today_ve
-    effective_department = await _effective_department(
-        request, db, current_user, departamento
+
+    scope = await resolve_report_scope(db, current_user)
+    if not scope.unrestricted and not scope.departments:
+        return DerivationReportResponse(
+            date_from=fecha_desde, date_to=fecha_hasta, total=0, items=[]
+        )
+
+    effective_department = await _scoped_department(
+        request, db, current_user, departamento, scope
     )
     service = _visit_service(db, with_audit=True)
     try:
@@ -751,6 +829,13 @@ async def derivations_report(
         )
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
+    if not scope.unrestricted:
+        items = [
+            item
+            for item in items
+            if scope.allows_department(item.from_area_name)
+            or scope.allows_department(item.to_area_name)
+        ]
     return DerivationReportResponse(
         date_from=fecha_desde,
         date_to=fecha_hasta,
@@ -768,17 +853,22 @@ async def live_active_attention(
 ) -> ActiveAttentionResponse:
     """Vista en vivo 'quién atiende qué': funcionario + contribuyente por área.
 
-    Panel de gerencia: sin datos sensibles, solo nombres y área.
+    Panel de gerencia: sin datos sensibles, solo nombres y área. Alcance
+    (F5): cada rol ve solo sus coordinaciones.
     """
-    effective_department = await _effective_department(
-        request, db, current_user, departamento
+    scope = await resolve_report_scope(db, current_user)
+    if not scope.unrestricted and not scope.departments:
+        return ActiveAttentionResponse(items=[])
+
+    effective_department = await _scoped_department(
+        request, db, current_user, departamento, scope
     )
     service = _visit_service(db, with_audit=True)
     try:
         items = await service.live_active(department=effective_department)
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Base de datos no disponible") from exc
-    return ActiveAttentionResponse(items=items)
+    return ActiveAttentionResponse(items=scope.filter_items(items))
 
 @router.get("/{visit_id}", response_model=VisitPublic | VisitWithPhotosPublic)
 async def get_visit_detail(

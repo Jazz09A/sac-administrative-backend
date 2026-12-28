@@ -19,6 +19,7 @@ from src.core.security import (
     verify_password,
 )
 from src.crud.areas import get_user_area
+from src.crud.divisions import get_user_division
 from src.crud.users import (
     get_user_by_email,
     get_user_by_person_id,
@@ -62,6 +63,8 @@ class MeResponse(BaseModel):
     person_id: str
     area: Optional[str] = None
     area_id: Optional[int] = None
+    division: Optional[str] = None
+    division_id: Optional[int] = None
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -126,6 +129,7 @@ async def get_me(
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
     area = await get_user_area(db, user.id)
+    division = await get_user_division(db, user.id)
     return MeResponse(
         id=str(user.id),
         fullName=user.full_name,
@@ -135,4 +139,6 @@ async def get_me(
         person_id=user.person_id,
         area=area.name if area else None,
         area_id=area.id if area else None,
+        division=division.name if division else None,
+        division_id=division.id if division else None,
     )

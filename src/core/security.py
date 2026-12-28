@@ -15,6 +15,7 @@ from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
 
 from .config import get_settings
+from .roles import OPERATOR_ROLES, ROLE_ADMIN, ROLE_FISCAL
 
 settings = get_settings()
 
@@ -70,7 +71,7 @@ async def verify_token(token: str) -> Optional[CurrentUser]:
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
         person_id: str = payload.get("sub")
-        role: str = payload.get("role", "user")
+        role: str = payload.get("role", ROLE_FISCAL)
         if person_id is None:
             return None
         return CurrentUser(person_id=person_id, role=role)
@@ -86,7 +87,7 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> CurrentUser:
     return user
 
 
-OPERATOR_ROLES = frozenset({"admin", "user", "gate", "officer", "manager"})
+# Roles operativos: viven en src/core/roles.py (catálogo único).
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
 
 
@@ -110,7 +111,7 @@ require_operator = require_roles(*sorted(OPERATOR_ROLES))
 
 async def require_admin(current_user: CurrentUserDep) -> CurrentUser:
     """Dependencia que requiere que el usuario sea administrador."""
-    if current_user.role != "admin":
+    if current_user.role != ROLE_ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Se requieren privilegios de administrador"
